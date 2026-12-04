@@ -221,8 +221,23 @@ object MuseJsBridge {
                     }
 
                     var imgs = searchRoot.querySelectorAll('img');
+                    var allNewImgs = [];
                     for (var m = 0; m < imgs.length; m++) {
-                        var img = imgs[m];
+                        allNewImgs.push(imgs[m]);
+                    }
+                    if (lastPromptEl) {
+                        var docImgs = document.querySelectorAll('img');
+                        for (var dm = 0; dm < docImgs.length; dm++) {
+                            var dImg = docImgs[dm];
+                            if (allNewImgs.indexOf(dImg) !== -1) continue;
+                            var dPos = lastPromptEl.compareDocumentPosition(dImg);
+                            if (dPos & Node.DOCUMENT_POSITION_FOLLOWING) {
+                                allNewImgs.push(dImg);
+                            }
+                        }
+                    }
+                    for (var m2 = 0; m2 < allNewImgs.length; m2++) {
+                        var img = allNewImgs[m2];
                         if (img.getAttribute('data-courier-old') === '1') continue;
                         var src = img.currentSrc || img.src || '';
                         if (!src) continue;

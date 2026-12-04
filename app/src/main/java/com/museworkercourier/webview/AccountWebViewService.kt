@@ -432,7 +432,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
                 // Wait briefly for final streaming characters & any DownloadListener callback to settle
                 delay(700L)
-                val finalState = readNewBubbleState(pollNewJs)
+                var finalState = readNewBubbleState(pollNewJs)
                 CookieManager.getInstance().flush()
 
                 if (finalState.generating) {
@@ -448,7 +448,26 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     )
                 }
 
-                // Check if Muse returned a file via DownloadListener or downloadable link inside the new bubble
+                sendLog("Jawaban teks dibaca: '${finalState.newText.replace("\n", " ").take(60)}'")
+
+                // Poll up to 30s for inline <img> (or download link) to finish rendering in DOM
+                if (capturedDownload == null && finalState.downloadLinks.isEmpty() && finalState.inlineImages.isEmpty()) {
+                    sendLog("Menunggu gambar inline di jawaban (maks 30 detik)...")
+                    val imgDeadline = System.currentTimeMillis() + IMAGE_WAIT_TIMEOUT_MS
+                    while (System.currentTimeMillis() < imgDeadline) {
+                        delay(500L)
+                        val polled = readNewBubbleState(pollNewJs)
+                        if (capturedDownload != null || polled.downloadLinks.isNotEmpty() || polled.inlineImages.isNotEmpty()) {
+                            finalState = polled
+                            break
+                        }
+                    }
+                    if (capturedDownload == null && finalState.downloadLinks.isEmpty() && finalState.inlineImages.isEmpty()) {
+                        sendLog("Tidak ada gambar inline dalam 30 detik, lanjut kirim RESULT teks")
+                    }
+                }
+
+                // Check if Muse returned a file via DownloadListener, download link, or inline <img>
                 val outputFilePath = resolveOutputFileIfAny(finalState)
                 ExecResult(true, finalState.newText, outputFilePath)
             } catch (t: Throwable) {
@@ -722,6 +741,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         private const val PROMPT_VERIFY_TIMEOUT_MS = 8_000L
         private const val RESPONSE_START_TIMEOUT_MS = 90_000L
         private const val GENERATION_TIMEOUT_MS = 300_000L
+        private const val IMAGE_WAIT_TIMEOUT_MS = 30_000L
     }
 }
 

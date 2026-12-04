@@ -446,17 +446,32 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     private suspend fun resolveOutputFileIfAny(finalState: NewBubbleState): String? {
         val dl = capturedDownload
         val link = finalState.downloadLinks.firstOrNull()
-        val targetUrl = dl?.url ?: link?.url ?: return null
-        val suggestedName = dl?.let {
-            URLUtil.guessFileName(it.url, it.contentDisposition, it.mimeType)
-        } ?: link?.name?.ifBlank { null } ?: "muse_output"
+        val inlineImg = finalState.inlineImages.firstOrNull()
+
+        if (inlineImg != null) {
+            sendLog(
+                "Gambar inline ditemukan (${finalState.inlineImages.size}): ${inlineImg.width}x${inlineImg.height}, src=${inlineImg.src.take(60)}"
+            )
+        } else if (dl != null || link != null) {
+            sendLog("File unduhan ditemukan: ${(dl?.url ?: link?.url).orEmpty().take(60)}")
+        } else {
+            return null
+        }
+
+        val targetUrl = dl?.url ?: link?.url ?: inlineImg?.src ?: return null
+        val suggestedName = when {
+            dl != null -> URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
+            link != null && link.name.isNotBlank() -> link.name
+            inlineImg != null -> "muse_image_${System.currentTimeMillis()}.png"
+            else -> "muse_output"
+        }
 
         val outDir = File(cacheDir, "courier_outputs/${UUID.randomUUID()}")
         if (!outDir.exists()) outDir.mkdirs()
 
-        return try {
+        val savedFile: File? = try {
             when {
-                targetUrl.startsWith("data:") -> saveDataUrlToFile(targetUrl, outDir, suggestedName)?.absolutePath
+                targetUrl.startsWith("data:") -> saveDataUrlToFile(targetUrl, outDir, suggestedName)
                 targetUrl.startsWith("blob:") -> {
                     val varName = "__courierBlob_${System.currentTimeMillis()}"
                     evaluateJsRaw(MuseJsBridge.buildFetchBlobToWindowJs(targetUrl, varName))
@@ -471,7 +486,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         delay(250L)
                     }
                     if (dataUrl.startsWith("data:")) {
-                        saveDataUrlToFile(dataUrl, outDir, suggestedName)?.absolutePath
+                        saveDataUrlToFile(dataUrl, outDir, suggestedName)
+                    } else if (inlineImg != null) {
+                        captureImageViaCanvas(inlineImg.src, outDir, suggestedName)
                     } else {
                         null
                     }
@@ -479,11 +496,41 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 targetUrl.startsWith("http://") || targetUrl.startsWith("https://") -> {
                     val cookie = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
                     val ua = dl?.userAgent?.ifBlank { null } ?: webView.settings.userAgentString.orEmpty()
-                    downloadHttpFile(targetUrl, cookie, ua, outDir, suggestedName)?.absolutePath
+                    val httpFile = downloadHttpFile(targetUrl, cookie, ua, outDir, suggestedName)
+                    if (httpFile != null && httpFile.exists() && httpFile.length() > 0L) {
+                        httpFile
+                    } else if (inlineImg != null) {
+                        captureImageViaCanvas(inlineImg.src, outDir, suggestedName)
+                    } else {
+                        null
+                    }
                 }
-                else -> null
+                else -> if (inlineImg != null) {
+                    captureImageViaCanvas(inlineImg.src, outDir, suggestedName)
+                } else {
+                    null
+                }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            sendLog("Gagal unduh gambar/file: ${t.message ?: t.javaClass.simpleName}")
+            null
+        }
+
+        if (savedFile != null && savedFile.exists() && savedFile.length() > 0L) {
+            sendLog("File/gambar diunduh (${savedFile.name}, ${savedFile.length()} bytes)")
+            return savedFile.absolutePath
+        }
+        sendLog("Gagal menyimpan file/gambar output, fallback ke RESULT teks")
+        return null
+    }
+
+    private suspend fun captureImageViaCanvas(imgSrc: String, outDir: File, fallbackName: String): File? {
+        val varName = "__courierCanvas_${System.currentTimeMillis()}"
+        evaluateJsRaw(MuseJsBridge.buildCaptureImgCanvasToWindowJs(imgSrc, varName))
+        val dataUrl = evaluateJsString("window['$varName'] || ''")
+        return if (dataUrl.startsWith("data:")) {
+            saveDataUrlToFile(dataUrl, outDir, fallbackName)
+        } else {
             null
         }
     }
@@ -533,18 +580,26 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val name: String
     )
 
+    private data class InlineImage(
+        val src: String,
+        val width: Int,
+        val height: Int,
+        val alt: String
+    )
+
     private data class NewBubbleState(
         val totalCount: Int,
         val hasNew: Boolean,
         val hasPromptInDom: Boolean,
         val newText: String,
         val downloadLinks: List<DownloadLink>,
+        val inlineImages: List<InlineImage>,
         val generating: Boolean
     )
 
     private suspend fun readNewBubbleState(pollNewJs: String): NewBubbleState {
         val jsonStr = evaluateJsString(pollNewJs)
-        if (jsonStr.isBlank()) return NewBubbleState(0, false, false, "", emptyList(), false)
+        if (jsonStr.isBlank()) return NewBubbleState(0, false, false, "", emptyList(), emptyList(), false)
         return try {
             val obj = JSONObject(jsonStr)
             val linksArr = obj.optJSONArray("downloadLinks")
@@ -558,16 +613,35 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     }
                 }
             }
+            val imgsArr = obj.optJSONArray("inlineImages")
+            val imgs = mutableListOf<InlineImage>()
+            if (imgsArr != null) {
+                for (i in 0 until imgsArr.length()) {
+                    val item = imgsArr.optJSONObject(i) ?: continue
+                    val s = item.optString("src", "")
+                    if (s.isNotBlank()) {
+                        imgs.add(
+                            InlineImage(
+                                src = s,
+                                width = item.optInt("width", 0),
+                                height = item.optInt("height", 0),
+                                alt = item.optString("alt", "")
+                            )
+                        )
+                    }
+                }
+            }
             NewBubbleState(
                 totalCount = obj.optInt("totalCount", 0),
                 hasNew = obj.optBoolean("hasNew", false),
                 hasPromptInDom = obj.optBoolean("hasPromptInDom", false),
                 newText = obj.optString("newText", ""),
                 downloadLinks = links,
+                inlineImages = imgs,
                 generating = obj.optBoolean("generating", false)
             )
         } catch (_: Throwable) {
-            NewBubbleState(0, false, false, "", emptyList(), false)
+            NewBubbleState(0, false, false, "", emptyList(), emptyList(), false)
         }
     }
 

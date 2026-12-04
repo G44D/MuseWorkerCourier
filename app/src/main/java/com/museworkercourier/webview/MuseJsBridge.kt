@@ -134,6 +134,10 @@ object MuseJsBridge {
                 var t = cleanText(all[i]);
                 if (t) sigs.push(t.slice(0, 120));
             }
+            var oldImgs = document.querySelectorAll('img');
+            for (var m = 0; m < oldImgs.length; m++) {
+                oldImgs[m].setAttribute('data-courier-old', '1');
+            }
             return JSON.stringify({ count: all.length, sigs: sigs });
         })();
     """
@@ -177,6 +181,7 @@ object MuseJsBridge {
                 var newText = '';
                 var hasNew = false;
                 var downloadLinks = [];
+                var inlineImages = [];
                 for (var i = bubbles.length - 1; i >= 0; i--) {
                     var el = bubbles[i];
                     if (el.getAttribute('data-courier-old') === '1') continue;
@@ -196,7 +201,8 @@ object MuseJsBridge {
                     hasNew = true;
                     newText = t;
 
-                    var anchors = el.querySelectorAll('a[href]');
+                    var searchRoot = el.closest('div[class*="hatch-chat-group"]') || el;
+                    var anchors = searchRoot.querySelectorAll('a[href]');
                     var fileExtRe = /\.(pdf|txt|csv|json|zip|tar|gz|png|jpe?g|webp|gif|svg|xlsx?|docx?|pptx?|py|js|ts|html|md|xml|apk|bin)(\?|#|$)/i;
                     for (var a = 0; a < anchors.length; a++) {
                         var anchor = anchors[a];
@@ -212,6 +218,25 @@ object MuseJsBridge {
                             });
                         }
                     }
+
+                    var imgs = searchRoot.querySelectorAll('img');
+                    for (var m = 0; m < imgs.length; m++) {
+                        var img = imgs[m];
+                        if (img.getAttribute('data-courier-old') === '1') continue;
+                        var src = img.currentSrc || img.src || '';
+                        if (!src) continue;
+                        var w = img.naturalWidth || img.width || 0;
+                        var h = img.naturalHeight || img.height || 0;
+                        var alt = (img.getAttribute('alt') || '').toLowerCase();
+                        if (alt.indexOf('avatar') !== -1 || alt.indexOf('logo') !== -1) continue;
+                        if (w > 0 && h > 0 && w < 100 && h < 100) continue;
+                        inlineImages.push({
+                            src: src,
+                            width: w,
+                            height: h,
+                            alt: img.getAttribute('alt') || ''
+                        });
+                    }
                     break;
                 }
 
@@ -221,6 +246,7 @@ object MuseJsBridge {
                     hasPromptInDom: !!lastPromptEl,
                     newText: newText,
                     downloadLinks: downloadLinks,
+                    inlineImages: inlineImages,
                     generating: generating
                 });
             })($oldSigsJson, $quotedPromptSnippet);
@@ -367,6 +393,43 @@ object MuseJsBridge {
                     window['$varName'] = 'ERROR:' + (err && err.message ? err.message : 'fetch');
                 });
             })($quotedUrl);
+        """.trimIndent()
+    }
+
+    fun buildCaptureImgCanvasToWindowJs(imgSrc: String, varName: String): String {
+        val quotedSrc = JSONObject.quote(imgSrc)
+        return """
+            (function(targetSrc) {
+                window['$varName'] = null;
+                try {
+                    var imgs = document.querySelectorAll('img');
+                    var found = null;
+                    for (var i = imgs.length - 1; i >= 0; i--) {
+                        if ((imgs[i].currentSrc || imgs[i].src || '') === targetSrc) {
+                            found = imgs[i];
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        window['$varName'] = 'ERROR:img_not_found';
+                        return;
+                    }
+                    var w = found.naturalWidth || found.width;
+                    var h = found.naturalHeight || found.height;
+                    if (!w || !h) {
+                        window['$varName'] = 'ERROR:img_zero_size';
+                        return;
+                    }
+                    var canvas = document.createElement('canvas');
+                    canvas.width = w;
+                    canvas.height = h;
+                    var ctx = canvas.getContext('2d');
+                    ctx.drawImage(found, 0, 0);
+                    window['$varName'] = canvas.toDataURL('image/png');
+                } catch (e) {
+                    window['$varName'] = 'ERROR:' + (e && e.message ? e.message : 'canvas');
+                }
+            })($quotedSrc);
         """.trimIndent()
     }
 }

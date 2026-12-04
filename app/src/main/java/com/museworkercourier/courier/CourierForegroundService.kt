@@ -406,7 +406,7 @@ class CourierForegroundService : Service() {
         const val ACTION_STOP = "com.museworkercourier.ACTION_STOP"
 
         private const val NOTIFICATION_ID = 1001
-        private const val WAKE_LOCK_TIMEOUT_MS = 5 * 60 * 1000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 8 * 60 * 1000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

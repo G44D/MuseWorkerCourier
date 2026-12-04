@@ -361,6 +361,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_COMPOSER_JS)
                     return@withContext ExecResult(false, "Gagal mengisi prompt ($accountId): $setResult | $diag")
                 }
+                sendLog("Prompt diketik ke textarea (${prompt.replace("\n", " ").take(40)})")
 
                 // Poll for Send button to appear & become enabled (up to 6 seconds)
                 var clickResult = ""
@@ -377,13 +378,35 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_COMPOSER_JS)
                     return@withContext ExecResult(false, "Gagal klik tombol Send ($accountId): $clickResult | $diag")
                 }
+                sendLog("Tombol kirim ditekan ($clickResult)")
 
-                // Phase 1: Wait up to 90s for generation to start OR for our prompt + new assistant bubble to appear
+                // Verify within 8s that the prompt actually appeared in the chat as a user bubble
+                var promptAppeared = false
+                val verifyDeadline = System.currentTimeMillis() + PROMPT_VERIFY_TIMEOUT_MS
+                while (System.currentTimeMillis() < verifyDeadline) {
+                    val state = readNewBubbleState(pollNewJs)
+                    if (state.hasPromptInDom || state.hasNew) {
+                        promptAppeared = true
+                        break
+                    }
+                    delay(400L)
+                }
+
+                if (!promptAppeared) {
+                    sendLog("Prompt tidak muncul di chat setelah tombol kirim ditekan")
+                    return@withContext ExecResult(
+                        false,
+                        "Gagal mengirim prompt ke muse.ai ($accountId): prompt tidak muncul di chat"
+                    )
+                }
+                sendLog("Prompt muncul di chat, menunggu jawaban Muse...")
+
+                // Phase 1: Wait up to 90s for generation to start OR for a new assistant bubble to appear
                 var started = false
                 val startDeadline = System.currentTimeMillis() + RESPONSE_START_TIMEOUT_MS
                 while (System.currentTimeMillis() < startDeadline) {
                     val state = readNewBubbleState(pollNewJs)
-                    if (state.generating || (state.hasNew && state.hasPromptInDom)) {
+                    if (state.generating || state.hasNew) {
                         started = true
                         break
                     }
@@ -397,7 +420,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     )
                 }
 
-                // Phase 2: Wait up to 120s until generation finishes AND the NEW assistant bubble has text
+                // Phase 2: Wait up to 300s until generation finishes AND the NEW assistant bubble has text
                 val genDeadline = System.currentTimeMillis() + GENERATION_TIMEOUT_MS
                 while (System.currentTimeMillis() < genDeadline) {
                     val state = readNewBubbleState(pollNewJs)
@@ -415,7 +438,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 if (finalState.generating) {
                     return@withContext ExecResult(
                         false,
-                        "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
+                        "Timeout 300 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
                     )
                 }
                 if (!finalState.hasNew || finalState.newText.isBlank()) {
@@ -696,8 +719,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
         private const val PAGE_READY_TIMEOUT_MS = 25_000L
         private const val SEND_BUTTON_TIMEOUT_MS = 6_000L
+        private const val PROMPT_VERIFY_TIMEOUT_MS = 8_000L
         private const val RESPONSE_START_TIMEOUT_MS = 90_000L
-        private const val GENERATION_TIMEOUT_MS = 120_000L
+        private const val GENERATION_TIMEOUT_MS = 300_000L
     }
 }
 

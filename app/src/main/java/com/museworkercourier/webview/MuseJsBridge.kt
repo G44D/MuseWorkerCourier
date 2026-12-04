@@ -127,7 +127,7 @@ object MuseJsBridge {
                 return (clone.innerText || clone.textContent || '').trim();
             }
 
-            var all = document.querySelectorAll('[class*="hatch-agent-bubble"], div[class*="hatch-chat-group"]');
+            var all = document.querySelectorAll('[class*="hatch-agent-bubble"], div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"]');
             var sigs = [];
             for (var i = 0; i < all.length; i++) {
                 all[i].setAttribute('data-courier-old', '1');
@@ -159,11 +159,12 @@ object MuseJsBridge {
                 var generating = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
                                     document.querySelector('button[aria-label="Stop"]'));
 
-                // Find the last chat element containing the newly sent prompt (ignoring textarea)
+                // Find the NEW chat element containing the newly sent prompt (ignoring textarea and old marked elements)
                 var lastPromptEl = null;
                 if (promptSnippet && promptSnippet.length >= 4) {
                     var groups = document.querySelectorAll('div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"]');
                     for (var g = groups.length - 1; g >= 0; g--) {
+                        if (groups[g].getAttribute('data-courier-old') === '1') continue;
                         if (groups[g].querySelector('textarea')) continue;
                         var gt = (groups[g].innerText || '').trim();
                         if (gt.indexOf(promptSnippet) !== -1) {

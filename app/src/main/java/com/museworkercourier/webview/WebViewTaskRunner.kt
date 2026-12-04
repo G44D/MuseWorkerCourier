@@ -142,6 +142,6 @@ class WebViewTaskRunner(private val context: Context) {
     }
 
     companion object {
-        private const val RUNNER_TIMEOUT_MS = 240_000L
+        private const val RUNNER_TIMEOUT_MS = 420_000L
     }
 }

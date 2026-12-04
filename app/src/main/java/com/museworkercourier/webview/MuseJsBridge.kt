@@ -307,12 +307,33 @@ object MuseJsBridge {
                         });
                     }
 
-                    // Path 1: Search ONLY inside the newest assistant message (searchRoot), never header/avatar/old messages
+                    // Path 1: Search <video> players inside searchRoot AND any new elements after lastPromptEl (including same-origin iframes)
+                    var vidList = [];
                     var vids = searchRoot.querySelectorAll('video');
+                    for (var v = 0; v < vids.length; v++) vidList.push(vids[v]);
+                    if (lastPromptEl) {
+                        var docVids = document.querySelectorAll('video');
+                        for (var dv = 0; dv < docVids.length; dv++) {
+                            if (vidList.indexOf(docVids[dv]) !== -1) continue;
+                            if (lastPromptEl.compareDocumentPosition(docVids[dv]) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                                vidList.push(docVids[dv]);
+                            }
+                        }
+                    }
+                    var iframes = searchRoot.querySelectorAll('iframe');
+                    for (var f = 0; f < iframes.length; f++) {
+                        try {
+                            if (iframes[f].contentDocument) {
+                                var fVids = iframes[f].contentDocument.querySelectorAll('video');
+                                for (var fv = 0; fv < fVids.length; fv++) vidList.push(fVids[fv]);
+                            }
+                        } catch (e) {}
+                    }
+
                     var videoCandidates = [];
                     var avatarRe = /(avatar|profile|boone|mascot|icon|logo|spinner|loading)/i;
-                    for (var v = 0; v < vids.length; v++) {
-                        var vid = vids[v];
+                    for (var v2 = 0; v2 < vidList.length; v2++) {
+                        var vid = vidList[v2];
                         if (vid.getAttribute('data-courier-old') === '1') continue;
                         var vSrc = vid.currentSrc || vid.src || '';
                         if (!vSrc) {
@@ -324,6 +345,7 @@ object MuseJsBridge {
                         var vw = vid.videoWidth || vid.clientWidth || 0;
                         var vh = vid.videoHeight || vid.clientHeight || 0;
                         var dur = (typeof vid.duration === 'number' && isFinite(vid.duration)) ? vid.duration : 0;
+                        var hasControls = !!(vid.hasAttribute('controls') || vid.controls);
 
                         // Check element & immediate ancestors for avatar/UI markers
                         var metaStr = (vSrc + ' ' + (vid.className || '') + ' ' + (vid.getAttribute('aria-label') || '')).toLowerCase();
@@ -334,21 +356,22 @@ object MuseJsBridge {
                         }
                         if (avatarRe.test(metaStr)) continue;
 
-                        // Skip short/square avatar loops (e.g. Boone 480x480 ~5s)
-                        if (dur > 0 && dur < 7.0) continue;
-                        if (vw > 0 && vh > 0 && vw === vh && vw <= 512 && dur < 8.0) continue;
-                        if (vw > 0 && vh > 0 && vw < 200 && vh < 200) continue;
+                        // Skip small/square looping avatars without player controls (e.g. Boone 480x480 ~5s)
+                        if (!hasControls && vw > 0 && vh > 0 && vw === vh && vw <= 512 && dur > 0 && dur < 8.0) continue;
+                        if (vw > 0 && vh > 0 && vw < 180 && vh < 180) continue;
 
                         videoCandidates.push({
                             src: vSrc,
                             width: vw,
                             height: vh,
                             duration: dur,
-                            idx: v
+                            hasControls: hasControls,
+                            idx: v2
                         });
                     }
-                    // Sort: longest duration first, then largest resolution, then latest in DOM
+                    // Sort: hasControls first, then longest duration, then largest resolution, then latest in DOM
                     videoCandidates.sort(function(a, b) {
+                        if (b.hasControls !== a.hasControls) return b.hasControls ? 1 : -1;
                         if (b.duration !== a.duration) return b.duration - a.duration;
                         var areaA = a.width * a.height;
                         var areaB = b.width * b.height;

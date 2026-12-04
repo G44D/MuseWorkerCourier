@@ -682,13 +682,13 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val inlineImg = if (!isVideoTask) finalState.inlineImages.firstOrNull() else null
 
         if (dl != null) {
-            sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(80)}")
+            sendLog("Video/file terdeteksi (DownloadListener): ${dl.url.take(80)}")
         } else if (videoLink != null) {
             val labelText = videoLink.rawText.ifBlank { videoLink.name }
-            sendLog("Tautan unduh MP4 ditemukan: teks='$labelText', url=${videoLink.url.take(100)}")
+            sendLog("Video terdeteksi (kartu/tautan unduh MP4): teks='$labelText', url=${videoLink.url.take(100)}")
         } else if (inlineVid != null) {
             sendLog(
-                "Video ditemukan di pesan terbaru: ${inlineVid.width}x${inlineVid.height}, durasi=${String.format(java.util.Locale.US, "%.1f", inlineVid.duration)}s, src=${inlineVid.src.take(60)}"
+                "Video terdeteksi (video player langsung): ${inlineVid.width}x${inlineVid.height}, durasi=${String.format(java.util.Locale.US, "%.1f", inlineVid.duration)}s, src=${inlineVid.src.take(80)}"
             )
         } else if (otherLink != null) {
             sendLog("File unduhan ditemukan: ${otherLink.url.take(60)}")

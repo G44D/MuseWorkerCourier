@@ -496,15 +496,23 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 val answerText = finalState.newText.ifBlank { "Video/media berhasil dibuat oleh Muse." }
                 sendLog("Jawaban teks dibaca: '${answerText.replace("\n", " ").take(60)}'")
 
-                // Poll up to 30s for inline media (<img>, <video>, <canvas>, or download link) if none present yet
+                // Poll for inline media (<img>, <video>, <canvas>, or download link) if none present yet
+                // For video tasks, wait up to remaining 420s budget; for text/image tasks, wait up to 30s
+                var extraNote: String? = null
                 if (capturedDownload == null &&
                     finalState.downloadLinks.isEmpty() &&
                     finalState.inlineImages.isEmpty() &&
                     finalState.inlineVideos.isEmpty() &&
                     !finalState.hasCanvas
                 ) {
-                    sendLog("Menunggu media/gambar/video di jawaban (maks 30 detik)...")
-                    val mediaDeadline = System.currentTimeMillis() + IMAGE_WAIT_TIMEOUT_MS
+                    val waitMs = if (isVideoTask) {
+                        (VIDEO_GENERATION_TIMEOUT_MS - (System.currentTimeMillis() - genStartMs))
+                            .coerceAtLeast(IMAGE_WAIT_TIMEOUT_MS)
+                    } else {
+                        IMAGE_WAIT_TIMEOUT_MS
+                    }
+                    sendLog("Menunggu media/gambar/video di pesan terbaru (maks ${waitMs / 1000} detik)...")
+                    val mediaDeadline = System.currentTimeMillis() + waitMs
                     while (System.currentTimeMillis() < mediaDeadline) {
                         delay(500L)
                         val polled = readNewBubbleState(pollNewJs)
@@ -521,15 +529,19 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     if (capturedDownload == null &&
                         finalState.downloadLinks.isEmpty() &&
                         finalState.inlineImages.isEmpty() &&
-                        finalState.inlineVideos.isNotEmpty().not() &&
+                        finalState.inlineVideos.isEmpty() &&
                         !finalState.hasCanvas
                     ) {
-                        sendLog("Tidak ada media/gambar/video dalam 30 detik, lanjut kirim RESULT teks")
+                        if (isVideoTask) {
+                            extraNote = "[Info: Tidak ada video yang muncul di pesan terbaru dalam batas tunggu.]"
+                            sendLog("Tidak ada video di pesan terbaru dalam batas tunggu, lanjut kirim RESULT teks")
+                        } else {
+                            sendLog("Tidak ada media/gambar/video dalam 30 detik, lanjut kirim RESULT teks")
+                        }
                     }
                 }
 
                 // Path 2: Interactive canvas animation (Three.js + Download Video .webm)
-                var extraNote: String? = null
                 if (capturedDownload == null &&
                     finalState.inlineVideos.isEmpty() &&
                     finalState.hasCanvas
@@ -631,7 +643,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         if (dl != null) {
             sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(60)}")
         } else if (inlineVid != null) {
-            sendLog("Video terdeteksi (lampiran langsung): src=${inlineVid.take(60)}")
+            sendLog(
+                "Video ditemukan di pesan terbaru: ${inlineVid.width}x${inlineVid.height}, durasi=${String.format(java.util.Locale.US, "%.1f", inlineVid.duration)}s, src=${inlineVid.src.take(60)}"
+            )
         } else if (inlineImg != null) {
             sendLog(
                 "Gambar inline ditemukan (${finalState.inlineImages.size}): ${inlineImg.width}x${inlineImg.height}, src=${inlineImg.src.take(60)}"
@@ -642,7 +656,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
             return null
         }
 
-        val targetUrl = dl?.url ?: inlineVid ?: link?.url ?: inlineImg?.src ?: return null
+        val targetUrl = dl?.url ?: inlineVid?.src ?: link?.url ?: inlineImg?.src ?: return null
         val suggestedName = when {
             dl != null -> {
                 val guessed = URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
@@ -655,7 +669,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 }
             }
             inlineVid != null -> {
-                val lower = inlineVid.lowercase()
+                val lower = inlineVid.src.lowercase()
                 val ext = when {
                     lower.contains(".mp4") || lower.contains("video/mp4") -> "mp4"
                     lower.contains(".mov") -> "mov"
@@ -789,6 +803,13 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val alt: String
     )
 
+    private data class InlineVideo(
+        val src: String,
+        val width: Int,
+        val height: Int,
+        val duration: Double
+    )
+
     private data class NewBubbleState(
         val totalCount: Int,
         val hasNew: Boolean,
@@ -796,7 +817,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val newText: String,
         val downloadLinks: List<DownloadLink>,
         val inlineImages: List<InlineImage>,
-        val inlineVideos: List<String>,
+        val inlineVideos: List<InlineVideo>,
         val hasCanvas: Boolean,
         val generating: Boolean
     )
@@ -838,12 +859,21 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 }
             }
             val vidsArr = obj.optJSONArray("inlineVideos")
-            val vids = mutableListOf<String>()
+            val vids = mutableListOf<InlineVideo>()
             if (vidsArr != null) {
                 for (i in 0 until vidsArr.length()) {
                     val item = vidsArr.optJSONObject(i) ?: continue
                     val s = item.optString("src", "")
-                    if (s.isNotBlank()) vids.add(s)
+                    if (s.isNotBlank()) {
+                        vids.add(
+                            InlineVideo(
+                                src = s,
+                                width = item.optInt("width", 0),
+                                height = item.optInt("height", 0),
+                                duration = item.optDouble("duration", 0.0)
+                            )
+                        )
+                    }
                 }
             }
             NewBubbleState(

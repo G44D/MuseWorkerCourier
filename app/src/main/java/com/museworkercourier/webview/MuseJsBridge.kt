@@ -260,30 +260,61 @@ object MuseJsBridge {
                         });
                     }
 
-                    // Check for direct <video> elements (Path 1) and interactive <canvas>/iframe (Path 2)
-                    var vidList = [];
+                    // Path 1: Search ONLY inside the newest assistant message (searchRoot), never header/avatar/old messages
                     var vids = searchRoot.querySelectorAll('video');
-                    for (var v = 0; v < vids.length; v++) vidList.push(vids[v]);
-                    if (lastPromptEl) {
-                        var docVids = document.querySelectorAll('video');
-                        for (var dv = 0; dv < docVids.length; dv++) {
-                            if (vidList.indexOf(docVids[dv]) !== -1) continue;
-                            if (lastPromptEl.compareDocumentPosition(docVids[dv]) & Node.DOCUMENT_POSITION_FOLLOWING) {
-                                vidList.push(docVids[dv]);
-                            }
-                        }
-                    }
-                    for (var v2 = 0; v2 < vidList.length; v2++) {
-                        var vid = vidList[v2];
+                    var videoCandidates = [];
+                    var avatarRe = /(avatar|profile|boone|mascot|icon|logo|spinner|loading)/i;
+                    for (var v = 0; v < vids.length; v++) {
+                        var vid = vids[v];
                         if (vid.getAttribute('data-courier-old') === '1') continue;
                         var vSrc = vid.currentSrc || vid.src || '';
                         if (!vSrc) {
                             var srcEl = vid.querySelector('source[src]');
                             if (srcEl) vSrc = srcEl.src || srcEl.getAttribute('src') || '';
                         }
-                        if (vSrc) {
-                            inlineVideos.push({ src: vSrc });
+                        if (!vSrc) continue;
+
+                        var vw = vid.videoWidth || vid.clientWidth || 0;
+                        var vh = vid.videoHeight || vid.clientHeight || 0;
+                        var dur = (typeof vid.duration === 'number' && isFinite(vid.duration)) ? vid.duration : 0;
+
+                        // Check element & immediate ancestors for avatar/UI markers
+                        var metaStr = (vSrc + ' ' + (vid.className || '') + ' ' + (vid.getAttribute('aria-label') || '')).toLowerCase();
+                        var p = vid.parentElement;
+                        for (var depth = 0; depth < 3 && p && p !== searchRoot; depth++) {
+                            metaStr += ' ' + (p.className || '') + ' ' + (p.getAttribute('aria-label') || '') + ' ' + (p.getAttribute('data-testid') || '');
+                            p = p.parentElement;
                         }
+                        if (avatarRe.test(metaStr)) continue;
+
+                        // Skip short/square avatar loops (e.g. Boone 480x480 ~5s)
+                        if (dur > 0 && dur < 7.0) continue;
+                        if (vw > 0 && vh > 0 && vw === vh && vw <= 512 && dur < 8.0) continue;
+                        if (vw > 0 && vh > 0 && vw < 200 && vh < 200) continue;
+
+                        videoCandidates.push({
+                            src: vSrc,
+                            width: vw,
+                            height: vh,
+                            duration: dur,
+                            idx: v
+                        });
+                    }
+                    // Sort: longest duration first, then largest resolution, then latest in DOM
+                    videoCandidates.sort(function(a, b) {
+                        if (b.duration !== a.duration) return b.duration - a.duration;
+                        var areaA = a.width * a.height;
+                        var areaB = b.width * b.height;
+                        if (areaB !== areaA) return areaB - areaA;
+                        return b.idx - a.idx;
+                    });
+                    for (var vc = 0; vc < videoCandidates.length; vc++) {
+                        inlineVideos.push({
+                            src: videoCandidates[vc].src,
+                            width: videoCandidates[vc].width,
+                            height: videoCandidates[vc].height,
+                            duration: videoCandidates[vc].duration
+                        });
                     }
 
                     var canvases = searchRoot.querySelectorAll('canvas, iframe');
@@ -291,16 +322,6 @@ object MuseJsBridge {
                         if (canvases[c].getAttribute('data-courier-old') !== '1') {
                             hasCanvas = true;
                             break;
-                        }
-                    }
-                    if (!hasCanvas && lastPromptEl) {
-                        var docCanvases = document.querySelectorAll('canvas, iframe');
-                        for (var dc = 0; dc < docCanvases.length; dc++) {
-                            if (docCanvases[dc].getAttribute('data-courier-old') === '1') continue;
-                            if (lastPromptEl.compareDocumentPosition(docCanvases[dc]) & Node.DOCUMENT_POSITION_FOLLOWING) {
-                                hasCanvas = true;
-                                break;
-                            }
                         }
                     }
                     break;

@@ -4,6 +4,15 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+data class MuseAccount(
+    val slot: Int,
+    val name: String,
+    val suffix: String
+)
 
 class AppConfig(context: Context) {
 
@@ -58,7 +67,122 @@ class AppConfig(context: Context) {
             plainPrefs.edit().putBoolean(KEY_WORKER_ENABLED, value).apply()
         }
 
+    fun getAccounts(): List<MuseAccount> {
+        val raw = plainPrefs.getString(KEY_ACCOUNTS_JSON, null)
+        if (raw.isNullOrBlank()) {
+            val defaults = listOf(
+                MuseAccount(1, "akun_1", "akun_1"),
+                MuseAccount(2, "akun_2", "akun_2"),
+                MuseAccount(3, "akun_3", "akun_3")
+            )
+            saveAccounts(defaults)
+            return defaults
+        }
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<MuseAccount>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val slot = obj.optInt("slot", 0)
+                val name = obj.optString("name", "").trim()
+                val suffix = obj.optString("suffix", "akun_$slot").trim()
+                if (slot in 1..MAX_ACCOUNTS && name.isNotEmpty()) {
+                    list.add(MuseAccount(slot, name, suffix))
+                }
+            }
+            list.sortedBy { it.slot }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun saveAccounts(accounts: List<MuseAccount>) {
+        val arr = JSONArray()
+        for (acc in accounts) {
+            arr.put(
+                JSONObject().apply {
+                    put("slot", acc.slot)
+                    put("name", acc.name)
+                    put("suffix", acc.suffix)
+                }
+            )
+        }
+        plainPrefs.edit().putString(KEY_ACCOUNTS_JSON, arr.toString()).commit()
+    }
+
+    fun addAccount(): Result<MuseAccount> {
+        val current = getAccounts().toMutableList()
+        if (current.size >= MAX_ACCOUNTS) {
+            return Result.failure(IllegalStateException("Maksimal $MAX_ACCOUNTS akun sudah tercapai."))
+        }
+        val usedSlots = current.map { it.slot }.toSet()
+        val freeSlot = (1..MAX_ACCOUNTS).firstOrNull { it !in usedSlots }
+            ?: return Result.failure(IllegalStateException("Tidak ada slot akun tersisa."))
+
+        val usedNames = current.map { it.name.lowercase() }.toSet()
+        var candidateName = "akun_$freeSlot"
+        var num = freeSlot
+        while (candidateName.lowercase() in usedNames) {
+            num++
+            candidateName = "akun_$num"
+        }
+
+        val newAcc = MuseAccount(slot = freeSlot, name = candidateName, suffix = "akun_$freeSlot")
+        current.add(newAcc)
+        saveAccounts(current.sortedBy { it.slot })
+        return Result.success(newAcc)
+    }
+
+    fun renameAccount(slot: Int, newNameRaw: String): Result<Pair<String, String>> {
+        val newName = newNameRaw.trim()
+        if (newName.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Nama akun tidak boleh kosong."))
+        }
+        if (newName.any { it.isWhitespace() }) {
+            return Result.failure(IllegalArgumentException("Nama akun tidak boleh mengandung spasi."))
+        }
+        val current = getAccounts().toMutableList()
+        val idx = current.indexOfFirst { it.slot == slot }
+        if (idx < 0) {
+            return Result.failure(IllegalArgumentException("Slot akun tidak ditemukan."))
+        }
+        if (current.any { it.slot != slot && it.name.equals(newName, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Nama '$newName' sudah dipakai akun lain."))
+        }
+        val oldName = current[idx].name
+        current[idx] = current[idx].copy(name = newName)
+        saveAccounts(current)
+        return Result.success(oldName to newName)
+    }
+
+    fun deleteAccount(slot: Int): Result<MuseAccount> {
+        val current = getAccounts().toMutableList()
+        val idx = current.indexOfFirst { it.slot == slot }
+        if (idx < 0) {
+            return Result.failure(IllegalArgumentException("Slot akun tidak ditemukan."))
+        }
+        val removed = current.removeAt(idx)
+        saveAccounts(current)
+        wipeAccountWebViewData(removed.suffix)
+        return Result.success(removed)
+    }
+
+    fun findAccountByName(accountId: String): MuseAccount? {
+        val target = accountId.trim()
+        return getAccounts().firstOrNull { it.name.equals(target, ignoreCase = true) }
+    }
+
+    private fun wipeAccountWebViewData(suffix: String) {
+        try {
+            val dataDir = File(appContext.applicationInfo.dataDir)
+            File(dataDir, "app_webview_$suffix").deleteRecursively()
+            File(appContext.cacheDir, "WebView_$suffix").deleteRecursively()
+        } catch (_: Throwable) {
+        }
+    }
+
     companion object {
+        const val MAX_ACCOUNTS = 10
         const val DEFAULT_GROUP_CHAT_ID = "-5597488706"
         private const val PLAIN_PREFS_NAME = "muse_worker_plain_prefs"
         private const val ENCRYPTED_PREFS_NAME = "muse_worker_secure_prefs"
@@ -66,5 +190,6 @@ class AppConfig(context: Context) {
         private const val KEY_GROUP_CHAT_ID = "group_chat_id"
         private const val KEY_LAST_UPDATE_ID = "last_update_id"
         private const val KEY_WORKER_ENABLED = "worker_enabled"
+        private const val KEY_ACCOUNTS_JSON = "muse_accounts_json"
     }
 }

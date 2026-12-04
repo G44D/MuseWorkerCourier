@@ -1,12 +1,13 @@
 package com.museworkercourier.ui
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -15,7 +16,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.museworkercourier.courier.CourierForegroundService
 import com.museworkercourier.data.ActivityLogger
 import com.museworkercourier.data.AppConfig
+import com.museworkercourier.data.MuseAccount
 import com.museworkercourier.databinding.ActivityMainBinding
+import com.museworkercourier.databinding.ItemAccountBinding
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -41,6 +44,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvAppTitle.text = "MuseWorkerCourier v$versionName"
         ActivityLogger.log("App dibuka: MuseWorkerCourier v$versionName")
         loadConfigToUi()
+        renderAccountsList()
         setupListeners()
         observeState()
         requestNotificationPermissionIfNeeded()
@@ -49,6 +53,82 @@ class MainActivity : AppCompatActivity() {
     private fun loadConfigToUi() {
         binding.etBotToken.setText(config.botToken)
         binding.etChatId.setText(config.groupChatId)
+    }
+
+    private fun renderAccountsList() {
+        val accounts = config.getAccounts()
+        binding.tvAccountsHeader.text = "Daftar Akun Muse (${accounts.size}/${AppConfig.MAX_ACCOUNTS})"
+        binding.btnAddAccount.isEnabled = accounts.size < AppConfig.MAX_ACCOUNTS
+        binding.accountsContainer.removeAllViews()
+
+        for (account in accounts) {
+            val rowBinding = ItemAccountBinding.inflate(
+                layoutInflater,
+                binding.accountsContainer,
+                false
+            )
+            rowBinding.tvAccountName.text = "${account.name} (slot ${account.slot})"
+
+            rowBinding.btnAccountLogin.setOnClickListener {
+                ActivityLogger.log("Membuka login WebView untuk akun '${account.name}' (slot ${account.slot})")
+                startActivity(LoginWebViewActivity.createIntent(this, account))
+            }
+
+            rowBinding.btnAccountRename.setOnClickListener {
+                showRenameDialog(account)
+            }
+
+            rowBinding.btnAccountDelete.setOnClickListener {
+                showDeleteDialog(account)
+            }
+
+            binding.accountsContainer.addView(rowBinding.root)
+        }
+    }
+
+    private fun showRenameDialog(account: MuseAccount) {
+        val input = EditText(this).apply {
+            setText(account.name)
+            setSelection(text.length)
+            hint = "Nama akun (tanpa spasi)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ganti Nama Akun")
+            .setMessage("Ubah nama untuk '${account.name}' (tanpa spasi):")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val newName = input.text?.toString().orEmpty()
+                config.renameAccount(account.slot, newName)
+                    .onSuccess { (oldName, updatedName) ->
+                        ActivityLogger.log("Akun diganti nama: '$oldName' -> '$updatedName'")
+                        renderAccountsList()
+                        Toast.makeText(this, "Nama diubah ke $updatedName", Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(this, err.message ?: "Gagal ganti nama", Toast.LENGTH_SHORT).show()
+                    }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showDeleteDialog(account: MuseAccount) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus Akun")
+            .setMessage("Hapus akun '${account.name}' beserta data login WebView-nya?")
+            .setPositiveButton("Hapus") { _, _ ->
+                config.deleteAccount(account.slot)
+                    .onSuccess { removed ->
+                        ActivityLogger.log("Akun dihapus beserta data loginnya: '${removed.name}' (slot ${removed.slot})")
+                        renderAccountsList()
+                        Toast.makeText(this, "Akun ${removed.name} dihapus", Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(this, err.message ?: "Gagal menghapus akun", Toast.LENGTH_SHORT).show()
+                    }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun setupListeners() {
@@ -71,14 +151,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnLoginAkun1.setOnClickListener {
-            startActivity(Intent(this, LoginAkun1Activity::class.java))
-        }
-        binding.btnLoginAkun2.setOnClickListener {
-            startActivity(Intent(this, LoginAkun2Activity::class.java))
-        }
-        binding.btnLoginAkun3.setOnClickListener {
-            startActivity(Intent(this, LoginAkun3Activity::class.java))
+        binding.btnAddAccount.setOnClickListener {
+            config.addAccount()
+                .onSuccess { created ->
+                    ActivityLogger.log("Akun ditambahkan: '${created.name}' (slot ${created.slot})")
+                    renderAccountsList()
+                    binding.scrollAccounts.post {
+                        binding.scrollAccounts.fullScroll(android.view.View.FOCUS_DOWN)
+                    }
+                    Toast.makeText(this, "Akun ${created.name} ditambahkan", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure { err ->
+                    Toast.makeText(this, err.message ?: "Gagal menambah akun", Toast.LENGTH_SHORT).show()
+                }
         }
 
         binding.btnClearLog.setOnClickListener {

@@ -122,11 +122,12 @@ object TaskParser {
     }
 
     fun normalizeAccountId(raw: String): String {
-        return when (raw.lowercase()) {
-            "akun_1", "akun1", "1" -> "akun_1"
-            "akun_2", "akun2", "2" -> "akun_2"
-            "akun_3", "akun3", "3" -> "akun_3"
-            else -> raw.lowercase()
+        val trimmed = raw.trim()
+        return when (trimmed.lowercase()) {
+            "1", "akun1", "akun_1" -> "akun_1"
+            "2", "akun2", "akun_2" -> "akun_2"
+            "3", "akun3", "akun_3" -> "akun_3"
+            else -> trimmed.lowercase()
         }
     }
 }

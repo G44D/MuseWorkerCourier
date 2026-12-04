@@ -184,7 +184,8 @@ class CourierForegroundService : Service() {
     }
 
     private suspend fun enqueueForAccount(task: CourierTask) {
-        val channel = accountQueues.computeIfAbsent(task.accountId) { accountKey ->
+        val key = task.accountId.lowercase()
+        val channel = accountQueues.computeIfAbsent(key) { accountKey ->
             val ch = Channel<CourierTask>(Channel.UNLIMITED)
             serviceScope.launch {
                 for (queuedTask in ch) {

@@ -1056,6 +1056,13 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     }
 }
 
-class WorkerAkun1Service : AccountWebViewService("akun_1")
-class WorkerAkun2Service : AccountWebViewService("akun_2")
-class WorkerAkun3Service : AccountWebViewService("akun_3")
+class WorkerSlot1Service : AccountWebViewService("akun_1")
+class WorkerSlot2Service : AccountWebViewService("akun_2")
+class WorkerSlot3Service : AccountWebViewService("akun_3")
+class WorkerSlot4Service : AccountWebViewService("akun_4")
+class WorkerSlot5Service : AccountWebViewService("akun_5")
+class WorkerSlot6Service : AccountWebViewService("akun_6")
+class WorkerSlot7Service : AccountWebViewService("akun_7")
+class WorkerSlot8Service : AccountWebViewService("akun_8")
+class WorkerSlot9Service : AccountWebViewService("akun_9")
+class WorkerSlot10Service : AccountWebViewService("akun_10")

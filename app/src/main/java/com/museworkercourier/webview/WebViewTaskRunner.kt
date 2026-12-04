@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import com.museworkercourier.data.ActivityLogger
+import com.museworkercourier.data.AppConfig
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
@@ -28,11 +29,21 @@ class WebViewTaskRunner(private val context: Context) {
         prompt: String,
         inputFilePath: String? = null
     ): Result<WebViewResult> {
-        val serviceClass = when (accountId) {
-            "akun_1" -> WorkerAkun1Service::class.java
-            "akun_2" -> WorkerAkun2Service::class.java
-            "akun_3" -> WorkerAkun3Service::class.java
-            else -> return Result.failure(IllegalArgumentException("Akun tidak dikenal: $accountId"))
+        val account = AppConfig(context).findAccountByName(accountId)
+            ?: return Result.failure(IllegalArgumentException("Akun '$accountId' tidak ditemukan di daftar akun."))
+
+        val serviceClass = when (account.slot) {
+            1 -> WorkerSlot1Service::class.java
+            2 -> WorkerSlot2Service::class.java
+            3 -> WorkerSlot3Service::class.java
+            4 -> WorkerSlot4Service::class.java
+            5 -> WorkerSlot5Service::class.java
+            6 -> WorkerSlot6Service::class.java
+            7 -> WorkerSlot7Service::class.java
+            8 -> WorkerSlot8Service::class.java
+            9 -> WorkerSlot9Service::class.java
+            10 -> WorkerSlot10Service::class.java
+            else -> return Result.failure(IllegalArgumentException("Slot akun tidak valid: ${account.slot}"))
         }
 
         return try {

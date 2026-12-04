@@ -26,19 +26,17 @@
             </intent-filter>
         </activity>
 
-        <!-- Each account's login WebView runs in its own isolated process so WebView.setDataDirectorySuffix works safely -->
-        <activity
-            android:name=".ui.LoginAkun1Activity"
-            android:exported="false"
-            android:process=":wv_akun_1" />
-        <activity
-            android:name=".ui.LoginAkun2Activity"
-            android:exported="false"
-            android:process=":wv_akun_2" />
-        <activity
-            android:name=".ui.LoginAkun3Activity"
-            android:exported="false"
-            android:process=":wv_akun_3" />
+        <!-- Isolated login WebView activities (slots 1..10) -->
+        <activity android:name=".ui.LoginSlot1Activity" android:exported="false" android:process=":wv_akun_1" />
+        <activity android:name=".ui.LoginSlot2Activity" android:exported="false" android:process=":wv_akun_2" />
+        <activity android:name=".ui.LoginSlot3Activity" android:exported="false" android:process=":wv_akun_3" />
+        <activity android:name=".ui.LoginSlot4Activity" android:exported="false" android:process=":wv_akun_4" />
+        <activity android:name=".ui.LoginSlot5Activity" android:exported="false" android:process=":wv_akun_5" />
+        <activity android:name=".ui.LoginSlot6Activity" android:exported="false" android:process=":wv_akun_6" />
+        <activity android:name=".ui.LoginSlot7Activity" android:exported="false" android:process=":wv_akun_7" />
+        <activity android:name=".ui.LoginSlot8Activity" android:exported="false" android:process=":wv_akun_8" />
+        <activity android:name=".ui.LoginSlot9Activity" android:exported="false" android:process=":wv_akun_9" />
+        <activity android:name=".ui.LoginSlot10Activity" android:exported="false" android:process=":wv_akun_10" />
 
         <service
             android:name=".courier.CourierForegroundService"
@@ -46,22 +44,17 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- Isolated WebView worker services per account -->
-        <service
-            android:name=".webview.WorkerAkun1Service"
-            android:enabled="true"
-            android:exported="false"
-            android:process=":wv_akun_1" />
-        <service
-            android:name=".webview.WorkerAkun2Service"
-            android:enabled="true"
-            android:exported="false"
-            android:process=":wv_akun_2" />
-        <service
-            android:name=".webview.WorkerAkun3Service"
-            android:enabled="true"
-            android:exported="false"
-            android:process=":wv_akun_3" />
+        <!-- Isolated WebView worker services (slots 1..10) -->
+        <service android:name=".webview.WorkerSlot1Service" android:enabled="true" android:exported="false" android:process=":wv_akun_1" />
+        <service android:name=".webview.WorkerSlot2Service" android:enabled="true" android:exported="false" android:process=":wv_akun_2" />
+        <service android:name=".webview.WorkerSlot3Service" android:enabled="true" android:exported="false" android:process=":wv_akun_3" />
+        <service android:name=".webview.WorkerSlot4Service" android:enabled="true" android:exported="false" android:process=":wv_akun_4" />
+        <service android:name=".webview.WorkerSlot5Service" android:enabled="true" android:exported="false" android:process=":wv_akun_5" />
+        <service android:name=".webview.WorkerSlot6Service" android:enabled="true" android:exported="false" android:process=":wv_akun_6" />
+        <service android:name=".webview.WorkerSlot7Service" android:enabled="true" android:exported="false" android:process=":wv_akun_7" />
+        <service android:name=".webview.WorkerSlot8Service" android:enabled="true" android:exported="false" android:process=":wv_akun_8" />
+        <service android:name=".webview.WorkerSlot9Service" android:enabled="true" android:exported="false" android:process=":wv_akun_9" />
+        <service android:name=".webview.WorkerSlot10Service" android:enabled="true" android:exported="false" android:process=":wv_akun_10" />
 
         <receiver
             android:name=".courier.BootReceiver"

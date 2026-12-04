@@ -1,0 +1,134 @@
+package com.museworkercourier.webview
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
+import java.util.UUID
+import kotlin.coroutines.resume
+
+data class WebViewResult(
+    val text: String,
+    val outputFilePath: String? = null
+)
+
+class WebViewTaskRunner(private val context: Context) {
+
+    suspend fun runPrompt(
+        accountId: String,
+        prompt: String,
+        inputFilePath: String? = null
+    ): Result<WebViewResult> {
+        val serviceClass = when (accountId) {
+            "akun_1" -> WorkerAkun1Service::class.java
+            "akun_2" -> WorkerAkun2Service::class.java
+            "akun_3" -> WorkerAkun3Service::class.java
+            else -> return Result.failure(IllegalArgumentException("Akun tidak dikenal: $accountId"))
+        }
+
+        return try {
+            withTimeout(RUNNER_TIMEOUT_MS) {
+                executeBoundCall(serviceClass, prompt, inputFilePath)
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun executeBoundCall(
+        serviceClass: Class<*>,
+        prompt: String,
+        inputFilePath: String?
+    ): Result<WebViewResult> = suspendCancellableCoroutine { cont ->
+        val requestId = UUID.randomUUID().toString()
+        var isUnbound = false
+        var serviceConnection: ServiceConnection? = null
+
+        fun safeUnbind() {
+            if (!isUnbound) {
+                isUnbound = true
+                serviceConnection?.let {
+                    try {
+                        context.unbindService(it)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        val replyHandler = object : Handler(Looper.getMainLooper()) {
+            override fun handleMessage(msg: Message) {
+                if (msg.what == AccountWebViewService.MSG_TASK_RESULT) {
+                    val respId = msg.data.getString(AccountWebViewService.KEY_REQUEST_ID)
+                    if (respId == requestId) {
+                        val ok = msg.data.getBoolean(AccountWebViewService.KEY_SUCCESS, false)
+                        val text = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
+                        val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
+                        safeUnbind()
+                        if (cont.isActive) {
+                            if (ok) {
+                                cont.resume(Result.success(WebViewResult(text, outPath)))
+                            } else {
+                                cont.resume(Result.failure(RuntimeException(text)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val replyMessenger = Messenger(replyHandler)
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val remoteMessenger = Messenger(service)
+                val message = Message.obtain(null, AccountWebViewService.MSG_EXECUTE_TASK).apply {
+                    replyTo = replyMessenger
+                    data = Bundle().apply {
+                        putString(AccountWebViewService.KEY_REQUEST_ID, requestId)
+                        putString(AccountWebViewService.KEY_PROMPT, prompt)
+                        inputFilePath?.let { putString(AccountWebViewService.KEY_INPUT_FILE_PATH, it) }
+                    }
+                }
+                try {
+                    remoteMessenger.send(message)
+                } catch (t: Throwable) {
+                    safeUnbind()
+                    if (cont.isActive) {
+                        cont.resume(Result.failure(t))
+                    }
+                }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                safeUnbind()
+                if (cont.isActive) {
+                    cont.resume(Result.failure(RuntimeException("Koneksi ke WebView service terputus.")))
+                }
+            }
+        }
+
+        serviceConnection = conn
+        cont.invokeOnCancellation { safeUnbind() }
+
+        val intent = Intent(context, serviceClass)
+        val bound = context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        if (!bound) {
+            safeUnbind()
+            if (cont.isActive) {
+                cont.resume(Result.failure(RuntimeException("Gagal bind ke ${serviceClass.simpleName}")))
+            }
+        }
+    }
+
+    companion object {
+        private const val RUNNER_TIMEOUT_MS = 240_000L
+    }
+}

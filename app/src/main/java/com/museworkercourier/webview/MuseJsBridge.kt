@@ -1,0 +1,300 @@
+package com.museworkercourier.webview
+
+import android.annotation.SuppressLint
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import android.webkit.WebView
+import org.json.JSONObject
+
+object MuseJsBridge {
+
+    const val MUSE_URL = "https://muse.ai"
+
+    const val CHECK_READY_JS = """
+        (function() {
+            return document.querySelector('[data-hatch-shell-hydration-state]') != null &&
+                   document.querySelector('textarea') != null;
+        })();
+    """
+
+    fun buildSetPromptJs(prompt: String): String {
+        val quoted = JSONObject.quote(prompt)
+        return """
+            (function(promptText) {
+                var ta = document.querySelector('textarea');
+                if (!ta) return 'NO_TEXTAREA';
+                ta.focus();
+                var desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                if (desc && desc.set) {
+                    desc.set.call(ta, promptText);
+                } else {
+                    ta.value = promptText;
+                }
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                ta.dispatchEvent(new Event('change', { bubbles: true }));
+                return 'OK';
+            })($quoted);
+        """.trimIndent()
+    }
+
+    const val CLICK_SEND_JS = """
+        (function() {
+            function isEnabled(btn) {
+                if (!btn) return false;
+                if (btn.disabled) return false;
+                if (btn.getAttribute('aria-disabled') === 'true') return false;
+                return true;
+            }
+
+            var selectors = [
+                'button[data-testid="hatch-composer-send-button"]',
+                '[data-testid="hatch-composer-send-button"]',
+                'button[aria-label="Send"]',
+                'button[aria-label*="Send" i]',
+                'button[aria-label*="Kirim" i]'
+            ];
+
+            var candidate = null;
+            for (var i = 0; i < selectors.length; i++) {
+                var el = document.querySelector(selectors[i]);
+                if (el) {
+                    candidate = el;
+                    break;
+                }
+            }
+
+            var ta = document.querySelector('textarea');
+            var composer = ta ? (ta.closest('form') || (ta.parentElement && ta.parentElement.parentElement) || ta.parentElement) : null;
+
+            if (!candidate && composer) {
+                candidate = composer.querySelector('button[type="submit"]');
+            }
+
+            if (!candidate && composer) {
+                var btns = composer.querySelectorAll('button');
+                var skipRe = /(attach|upload|file|image|photo|mic|voice|audio|stop|menu|model|plus|add|lampir|unggah|suara)/i;
+                for (var j = btns.length - 1; j >= 0; j--) {
+                    var b = btns[j];
+                    var aria = b.getAttribute('aria-label') || '';
+                    var testId = b.getAttribute('data-testid') || '';
+                    if (skipRe.test(aria) || skipRe.test(testId)) continue;
+                    if (b.querySelector('svg') || b.type === 'submit') {
+                        candidate = b;
+                        break;
+                    }
+                }
+            }
+
+            if (!candidate) return 'WAIT_NOT_FOUND';
+            if (!isEnabled(candidate)) return 'WAIT_DISABLED';
+
+            candidate.click();
+            var label = candidate.getAttribute('data-testid') || candidate.getAttribute('aria-label') || candidate.type || 'composer-btn';
+            return 'CLICKED:' + label;
+        })();
+    """
+
+    const val DIAGNOSE_COMPOSER_JS = """
+        (function() {
+            var ta = document.querySelector('textarea');
+            var composer = ta ? (ta.closest('form') || (ta.parentElement && ta.parentElement.parentElement) || ta.parentElement) : null;
+            var btns = document.querySelectorAll('button');
+            var btnList = [];
+            for (var i = 0; i < Math.min(btns.length, 15); i++) {
+                var b = btns[i];
+                btnList.push(
+                    '[testid=' + (b.getAttribute('data-testid') || '') +
+                    ',aria=' + (b.getAttribute('aria-label') || '') +
+                    ',type=' + (b.type || '') +
+                    ',dis=' + (!!b.disabled) +
+                    ',txt=' + ((b.innerText || '').trim().slice(0, 20)) + ']'
+                );
+            }
+            var html = composer ? composer.outerHTML.slice(0, 600) : 'NO_COMPOSER';
+            return 'url=' + location.href + ' | buttons=' + btnList.join(';') + ' | composerHtml=' + html;
+        })();
+    """
+
+    const val MARK_OLD_BUBBLES_JS = """
+        (function() {
+            function cleanText(el) {
+                if (!el) return '';
+                var clone = el.cloneNode(true);
+                var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]');
+                for (var i = 0; i < noise.length; i++) {
+                    noise[i].remove();
+                }
+                return (clone.innerText || clone.textContent || '').trim();
+            }
+
+            var all = document.querySelectorAll('[class*="hatch-agent-bubble"], div[class*="hatch-chat-group"]');
+            var sigs = [];
+            for (var i = 0; i < all.length; i++) {
+                all[i].setAttribute('data-courier-old', '1');
+                var t = cleanText(all[i]);
+                if (t) sigs.push(t.slice(0, 120));
+            }
+            return JSON.stringify({ count: all.length, sigs: sigs });
+        })();
+    """
+
+    fun buildPollNewBubbleJs(oldSigsJson: String, prompt: String): String {
+        val quotedPromptSnippet = JSONObject.quote(prompt.trim().take(40))
+        return """
+            (function(oldSigs, promptSnippet) {
+                function cleanText(el) {
+                    if (!el) return '';
+                    var clone = el.cloneNode(true);
+                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]');
+                    for (var i = 0; i < noise.length; i++) {
+                        noise[i].remove();
+                    }
+                    return (clone.innerText || clone.textContent || '').trim();
+                }
+
+                var generating = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
+                                    document.querySelector('button[aria-label="Stop"]'));
+
+                // Find the last chat element containing the newly sent prompt (ignoring textarea)
+                var lastPromptEl = null;
+                if (promptSnippet && promptSnippet.length >= 4) {
+                    var groups = document.querySelectorAll('div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"]');
+                    for (var g = groups.length - 1; g >= 0; g--) {
+                        if (groups[g].querySelector('textarea')) continue;
+                        var gt = (groups[g].innerText || '').trim();
+                        if (gt.indexOf(promptSnippet) !== -1) {
+                            lastPromptEl = groups[g];
+                            break;
+                        }
+                    }
+                }
+
+                var bubbles = document.querySelectorAll('[class*="hatch-agent-bubble"]');
+                if (bubbles.length === 0) {
+                    bubbles = document.querySelectorAll('div[class*="hatch-chat-group"]');
+                }
+
+                var newText = '';
+                var hasNew = false;
+                var downloadLinks = [];
+                for (var i = bubbles.length - 1; i >= 0; i--) {
+                    var el = bubbles[i];
+                    if (el.getAttribute('data-courier-old') === '1') continue;
+                    if (lastPromptEl && el !== lastPromptEl) {
+                        // Ensure assistant bubble is AFTER (or inside) the newly sent prompt element in DOM order
+                        var pos = lastPromptEl.compareDocumentPosition(el);
+                        var isAfter = !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+                        var isInside = lastPromptEl.contains(el);
+                        if (!isAfter && !isInside) continue;
+                    }
+                    var t = cleanText(el);
+                    if (!t) continue;
+                    // Never return the user's own prompt text as the assistant answer
+                    if (promptSnippet && t === promptSnippet) continue;
+                    var sig = t.slice(0, 120);
+                    if (oldSigs.indexOf(sig) !== -1) continue;
+                    hasNew = true;
+                    newText = t;
+
+                    var anchors = el.querySelectorAll('a[href]');
+                    var fileExtRe = /\.(pdf|txt|csv|json|zip|tar|gz|png|jpe?g|webp|gif|svg|xlsx?|docx?|pptx?|py|js|ts|html|md|xml|apk|bin)(\?|#|$)/i;
+                    for (var a = 0; a < anchors.length; a++) {
+                        var anchor = anchors[a];
+                        var href = anchor.getAttribute('href') || '';
+                        if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) continue;
+                        var hasDlAttr = anchor.hasAttribute('download');
+                        var isBlobOrData = href.indexOf('blob:') === 0 || href.indexOf('data:') === 0;
+                        var isDownloadPath = /download|export|attachment|\/files\//i.test(href) || fileExtRe.test(href);
+                        if (hasDlAttr || isBlobOrData || isDownloadPath) {
+                            downloadLinks.push({
+                                url: anchor.href || href,
+                                name: anchor.getAttribute('download') || (anchor.innerText || '').trim() || ''
+                            });
+                        }
+                    }
+                    break;
+                }
+
+                return JSON.stringify({
+                    totalCount: bubbles.length,
+                    hasNew: hasNew,
+                    hasPromptInDom: !!lastPromptEl,
+                    newText: newText,
+                    downloadLinks: downloadLinks,
+                    generating: generating
+                });
+            })($oldSigsJson, $quotedPromptSnippet);
+        """.trimIndent()
+    }
+
+    const val TRIGGER_FILE_ATTACH_JS = """
+        (function() {
+            var fileInput = document.querySelector('input[type="file"]');
+            if (fileInput) {
+                fileInput.click();
+                return 'CLICKED_INPUT';
+            }
+            var attachSelectors = [
+                'button[data-testid*="attach" i]',
+                'button[data-testid*="upload" i]',
+                'button[aria-label*="attach" i]',
+                'button[aria-label*="upload" i]',
+                'button[aria-label*="file" i]',
+                'button[aria-label*="lampir" i]',
+                'button[aria-label*="unggah" i]',
+                'button[aria-label*="add" i]'
+            ];
+            for (var i = 0; i < attachSelectors.length; i++) {
+                var btn = document.querySelector(attachSelectors[i]);
+                if (btn && !btn.disabled) {
+                    btn.click();
+                    return 'CLICKED_BTN:' + attachSelectors[i];
+                }
+            }
+            return 'NO_ATTACH_CONTROL';
+        })();
+    """
+
+    fun buildFetchBlobToWindowJs(blobUrl: String, varName: String): String {
+        val quotedUrl = JSONObject.quote(blobUrl)
+        return """
+            (function(url) {
+                window['$varName'] = null;
+                fetch(url).then(function(r) { return r.blob(); }).then(function(blob) {
+                    var reader = new FileReader();
+                    reader.onloadend = function() {
+                        window['$varName'] = reader.result || 'ERROR:empty';
+                    };
+                    reader.onerror = function() {
+                        window['$varName'] = 'ERROR:read';
+                    };
+                    reader.readAsDataURL(blob);
+                }).catch(function(err) {
+                    window['$varName'] = 'ERROR:' + (err && err.message ? err.message : 'fetch');
+                });
+            })($quotedUrl);
+        """.trimIndent()
+    }
+}
+
+object WebViewConfigurator {
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun configure(webView: WebView) {
+        val settings: WebSettings = webView.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+
+        // Replace WebView marker "; wv" with standard Chrome Android User-Agent
+        val defaultUa = settings.userAgentString ?: ""
+        settings.userAgentString = defaultUa.replace("; wv", "")
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+    }
+}

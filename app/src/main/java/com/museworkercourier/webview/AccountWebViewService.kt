@@ -1,0 +1,534 @@
+package com.museworkercourier.webview
+
+import android.app.Service
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.util.Base64
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+abstract class AccountWebViewService(private val accountId: String) : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var webView: WebView
+    private lateinit var messenger: Messenger
+
+    private val downloadHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    @Volatile
+    private var pendingUploadFile: File? = null
+
+    @Volatile
+    private var fileChooserConsumed = false
+
+    @Volatile
+    private var capturedDownload: CapturedDownload? = null
+
+    private data class CapturedDownload(
+        val url: String,
+        val userAgent: String,
+        val contentDisposition: String,
+        val mimeType: String
+    )
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                WebView.setDataDirectorySuffix(accountId)
+            } catch (_: IllegalStateException) {
+                // Already initialized in this process
+            }
+        }
+
+        webView = WebView(applicationContext).apply {
+            WebViewConfigurator.configure(this)
+            webViewClient = object : WebViewClient() {
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    val file = pendingUploadFile
+                    pendingUploadFile = null
+                    if (file != null && file.exists()) {
+                        fileChooserConsumed = true
+                        filePathCallback?.onReceiveValue(arrayOf(Uri.fromFile(file)))
+                    } else {
+                        filePathCallback?.onReceiveValue(null)
+                    }
+                    return true
+                }
+            }
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                if (!url.isNullOrBlank()) {
+                    capturedDownload = CapturedDownload(
+                        url = url,
+                        userAgent = userAgent.orEmpty(),
+                        contentDisposition = contentDisposition.orEmpty(),
+                        mimeType = mimetype.orEmpty()
+                    )
+                }
+            }
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 1080, 1920)
+            onPause()
+        }
+
+        messenger = Messenger(IncomingHandler(Looper.getMainLooper()))
+    }
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        try {
+            webView.loadUrl("about:blank")
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
+    }
+
+    private inner class IncomingHandler(looper: Looper) : Handler(looper) {
+        override fun handleMessage(msg: Message) {
+            if (msg.what != MSG_EXECUTE_TASK) {
+                super.handleMessage(msg)
+                return
+            }
+
+            val replyTo = msg.replyTo ?: return
+            val prompt = msg.data.getString(KEY_PROMPT).orEmpty()
+            val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
+            val inputFilePath = msg.data.getString(KEY_INPUT_FILE_PATH)
+
+            serviceScope.launch {
+                val execResult = executePromptOnMuse(prompt, inputFilePath)
+                val replyMsg = Message.obtain(null, MSG_TASK_RESULT).apply {
+                    data = Bundle().apply {
+                        putString(KEY_REQUEST_ID, requestId)
+                        putBoolean(KEY_SUCCESS, execResult.success)
+                        putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
+                        execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
+                    }
+                }
+                try {
+                    replyTo.send(replyMsg)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private data class ExecResult(
+        val success: Boolean,
+        val textOrError: String,
+        val outputFilePath: String? = null
+    )
+
+    private suspend fun executePromptOnMuse(
+        prompt: String,
+        inputFilePath: String?
+    ): ExecResult {
+        return withContext(Dispatchers.Main.immediate) {
+            try {
+                pendingUploadFile = null
+                fileChooserConsumed = false
+                capturedDownload = null
+
+                webView.onResume()
+                webView.resumeTimers()
+                webView.loadUrl(MuseJsBridge.MUSE_URL)
+
+                val ready = waitForCondition(
+                    js = MuseJsBridge.CHECK_READY_JS,
+                    timeoutMs = PAGE_READY_TIMEOUT_MS,
+                    pollIntervalMs = 500L
+                )
+                if (!ready) {
+                    return@withContext ExecResult(
+                        false,
+                        "Timeout 25 detik menunggu muse.ai siap ($accountId). Pastikan akun sudah login."
+                    )
+                }
+
+                // Wait for existing chat history to finish rendering and stabilize before snapshotting old bubbles
+                delay(3000L)
+                var prevMarkRaw = evaluateJsString(MuseJsBridge.MARK_OLD_BUBBLES_JS)
+                var stableCycles = 0
+                val settleDeadline = System.currentTimeMillis() + 8_000L
+                while (System.currentTimeMillis() < settleDeadline && stableCycles < 3) {
+                    delay(500L)
+                    val curMarkRaw = evaluateJsString(MuseJsBridge.MARK_OLD_BUBBLES_JS)
+                    if (curMarkRaw == prevMarkRaw) {
+                        stableCycles++
+                    } else {
+                        stableCycles = 0
+                        prevMarkRaw = curMarkRaw
+                    }
+                }
+
+                val markObj = try {
+                    JSONObject(prevMarkRaw)
+                } catch (_: Throwable) {
+                    JSONObject()
+                }
+                val oldCount = markObj.optInt("count", 0)
+                val oldSigsJson = markObj.optJSONArray("sigs")?.toString() ?: "[]"
+                val pollNewJs = MuseJsBridge.buildPollNewBubbleJs(oldSigsJson, prompt)
+
+                // Attach input file via WebChromeClient.onShowFileChooser if provided
+                if (!inputFilePath.isNullOrBlank()) {
+                    val file = File(inputFilePath)
+                    if (!file.exists()) {
+                        return@withContext ExecResult(
+                            false,
+                            "File input tidak ditemukan ($accountId): $inputFilePath"
+                        )
+                    }
+                    pendingUploadFile = file
+                    fileChooserConsumed = false
+
+                    val attachRes1 = evaluateJsString(MuseJsBridge.TRIGGER_FILE_ATTACH_JS)
+                    if (attachRes1.startsWith("CLICKED_BTN")) {
+                        delay(500L)
+                        if (!fileChooserConsumed) {
+                            evaluateJsString(MuseJsBridge.TRIGGER_FILE_ATTACH_JS)
+                        }
+                    }
+
+                    val attachDeadline = System.currentTimeMillis() + 6_000L
+                    while (!fileChooserConsumed && System.currentTimeMillis() < attachDeadline) {
+                        delay(250L)
+                    }
+                    pendingUploadFile = null
+
+                    if (!fileChooserConsumed) {
+                        return@withContext ExecResult(
+                            false,
+                            "Gagal melampirkan file ke muse.ai ($accountId): kontrol upload tidak memicu file chooser ($attachRes1)."
+                        )
+                    }
+
+                    // Give Muse UI time to upload/attach the file preview before sending
+                    delay(2500L)
+                }
+
+                val setResult = evaluateJsString(MuseJsBridge.buildSetPromptJs(prompt))
+                if (setResult != "OK") {
+                    val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_COMPOSER_JS)
+                    return@withContext ExecResult(false, "Gagal mengisi prompt ($accountId): $setResult | $diag")
+                }
+
+                // Poll for Send button to appear & become enabled (up to 6 seconds)
+                var clickResult = ""
+                val clickDeadline = System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS
+                while (System.currentTimeMillis() < clickDeadline) {
+                    clickResult = evaluateJsString(MuseJsBridge.CLICK_SEND_JS)
+                    if (clickResult.startsWith("CLICKED")) {
+                        break
+                    }
+                    delay(250L)
+                }
+
+                if (!clickResult.startsWith("CLICKED")) {
+                    val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_COMPOSER_JS)
+                    return@withContext ExecResult(false, "Gagal klik tombol Send ($accountId): $clickResult | $diag")
+                }
+
+                // Phase 1: Wait up to 90s for generation to start OR for our prompt + new assistant bubble to appear
+                var started = false
+                val startDeadline = System.currentTimeMillis() + RESPONSE_START_TIMEOUT_MS
+                while (System.currentTimeMillis() < startDeadline) {
+                    val state = readNewBubbleState(pollNewJs)
+                    if (state.generating || (state.hasNew && state.hasPromptInDom)) {
+                        started = true
+                        break
+                    }
+                    delay(500L)
+                }
+
+                if (!started) {
+                    return@withContext ExecResult(
+                        false,
+                        "Timeout 90 detik menunggu pesan asisten baru dari muse.ai ($accountId, pesan_lama=$oldCount)."
+                    )
+                }
+
+                // Phase 2: Wait up to 120s until generation finishes AND the NEW assistant bubble has text
+                val genDeadline = System.currentTimeMillis() + GENERATION_TIMEOUT_MS
+                while (System.currentTimeMillis() < genDeadline) {
+                    val state = readNewBubbleState(pollNewJs)
+                    if (!state.generating && state.hasNew && state.newText.isNotBlank()) {
+                        break
+                    }
+                    delay(500L)
+                }
+
+                // Wait briefly for final streaming characters & any DownloadListener callback to settle
+                delay(700L)
+                val finalState = readNewBubbleState(pollNewJs)
+                CookieManager.getInstance().flush()
+
+                if (finalState.generating) {
+                    return@withContext ExecResult(
+                        false,
+                        "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
+                    )
+                }
+                if (!finalState.hasNew || finalState.newText.isBlank()) {
+                    return@withContext ExecResult(
+                        false,
+                        "Timeout: tidak ada pesan asisten baru setelah prompt dikirim ($accountId, pesan_lama=$oldCount, total=${finalState.totalCount})."
+                    )
+                }
+
+                // Check if Muse returned a file via DownloadListener or downloadable link inside the new bubble
+                val outputFilePath = resolveOutputFileIfAny(finalState)
+                ExecResult(true, finalState.newText, outputFilePath)
+            } catch (t: Throwable) {
+                ExecResult(false, "Error WebView ($accountId): ${t.message ?: t.javaClass.simpleName}")
+            } finally {
+                pendingUploadFile = null
+                // Free RAM immediately after finishing task
+                try {
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.onPause()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveOutputFileIfAny(finalState: NewBubbleState): String? {
+        val dl = capturedDownload
+        val link = finalState.downloadLinks.firstOrNull()
+        val targetUrl = dl?.url ?: link?.url ?: return null
+        val suggestedName = dl?.let {
+            URLUtil.guessFileName(it.url, it.contentDisposition, it.mimeType)
+        } ?: link?.name?.ifBlank { null } ?: "muse_output"
+
+        val outDir = File(cacheDir, "courier_outputs/${UUID.randomUUID()}")
+        if (!outDir.exists()) outDir.mkdirs()
+
+        return try {
+            when {
+                targetUrl.startsWith("data:") -> saveDataUrlToFile(targetUrl, outDir, suggestedName)?.absolutePath
+                targetUrl.startsWith("blob:") -> {
+                    val varName = "__courierBlob_${System.currentTimeMillis()}"
+                    evaluateJsRaw(MuseJsBridge.buildFetchBlobToWindowJs(targetUrl, varName))
+                    var dataUrl = ""
+                    val deadline = System.currentTimeMillis() + 15_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        val res = evaluateJsString("window['$varName'] || ''")
+                        if (res.isNotBlank()) {
+                            dataUrl = res
+                            break
+                        }
+                        delay(250L)
+                    }
+                    if (dataUrl.startsWith("data:")) {
+                        saveDataUrlToFile(dataUrl, outDir, suggestedName)?.absolutePath
+                    } else {
+                        null
+                    }
+                }
+                targetUrl.startsWith("http://") || targetUrl.startsWith("https://") -> {
+                    val cookie = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
+                    val ua = dl?.userAgent?.ifBlank { null } ?: webView.settings.userAgentString.orEmpty()
+                    downloadHttpFile(targetUrl, cookie, ua, outDir, suggestedName)?.absolutePath
+                }
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun saveDataUrlToFile(dataUrl: String, outDir: File, fallbackName: String): File? {
+        val commaIdx = dataUrl.indexOf(',')
+        if (commaIdx <= 0) return null
+        val meta = dataUrl.substring(5, commaIdx)
+        val payload = dataUrl.substring(commaIdx + 1)
+        val bytes = if (meta.contains(";base64")) {
+            Base64.decode(payload, Base64.DEFAULT)
+        } else {
+            Uri.decode(payload).toByteArray(Charsets.UTF_8)
+        }
+        val safeName = fallbackName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val outFile = File(outDir, safeName)
+        outFile.writeBytes(bytes)
+        return outFile
+    }
+
+    private suspend fun downloadHttpFile(
+        url: String,
+        cookie: String,
+        userAgent: String,
+        outDir: File,
+        fallbackName: String
+    ): File? = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder().url(url).get()
+        if (cookie.isNotBlank()) reqBuilder.header("Cookie", cookie)
+        if (userAgent.isNotBlank()) reqBuilder.header("User-Agent", userAgent)
+
+        downloadHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext null
+            val disp = resp.header("Content-Disposition")
+            val mime = resp.header("Content-Type")
+            val guessed = URLUtil.guessFileName(url, disp, mime).ifBlank { fallbackName }
+            val safeName = guessed.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val outFile = File(outDir, safeName)
+            val stream = resp.body?.byteStream() ?: return@withContext null
+            outFile.outputStream().use { out -> stream.copyTo(out) }
+            outFile
+        }
+    }
+
+    private data class DownloadLink(
+        val url: String,
+        val name: String
+    )
+
+    private data class NewBubbleState(
+        val totalCount: Int,
+        val hasNew: Boolean,
+        val hasPromptInDom: Boolean,
+        val newText: String,
+        val downloadLinks: List<DownloadLink>,
+        val generating: Boolean
+    )
+
+    private suspend fun readNewBubbleState(pollNewJs: String): NewBubbleState {
+        val jsonStr = evaluateJsString(pollNewJs)
+        if (jsonStr.isBlank()) return NewBubbleState(0, false, false, "", emptyList(), false)
+        return try {
+            val obj = JSONObject(jsonStr)
+            val linksArr = obj.optJSONArray("downloadLinks")
+            val links = mutableListOf<DownloadLink>()
+            if (linksArr != null) {
+                for (i in 0 until linksArr.length()) {
+                    val item = linksArr.optJSONObject(i) ?: continue
+                    val u = item.optString("url", "")
+                    if (u.isNotBlank()) {
+                        links.add(DownloadLink(u, item.optString("name", "")))
+                    }
+                }
+            }
+            NewBubbleState(
+                totalCount = obj.optInt("totalCount", 0),
+                hasNew = obj.optBoolean("hasNew", false),
+                hasPromptInDom = obj.optBoolean("hasPromptInDom", false),
+                newText = obj.optString("newText", ""),
+                downloadLinks = links,
+                generating = obj.optBoolean("generating", false)
+            )
+        } catch (_: Throwable) {
+            NewBubbleState(0, false, false, "", emptyList(), false)
+        }
+    }
+
+    private suspend fun waitForCondition(
+        js: String,
+        timeoutMs: Long,
+        pollIntervalMs: Long
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val raw = evaluateJsRaw(js)
+            if (raw.equals("true", ignoreCase = true)) {
+                return true
+            }
+            delay(pollIntervalMs)
+        }
+        return false
+    }
+
+    private suspend fun evaluateJsRaw(script: String): String =
+        suspendCancellableCoroutine { cont ->
+            webView.evaluateJavascript(script) { value ->
+                if (cont.isActive) {
+                    cont.resume(value ?: "null")
+                }
+            }
+        }
+
+    private suspend fun evaluateJsString(script: String): String {
+        val raw = evaluateJsRaw(script)
+        if (raw == "null" || raw.isBlank()) return ""
+        return try {
+            val parsed = JSONTokener(raw).nextValue()
+            parsed?.toString() ?: ""
+        } catch (_: Throwable) {
+            raw.trim('"')
+        }
+    }
+
+    companion object {
+        const val MSG_EXECUTE_TASK = 1
+        const val MSG_TASK_RESULT = 2
+
+        const val KEY_REQUEST_ID = "request_id"
+        const val KEY_PROMPT = "prompt"
+        const val KEY_INPUT_FILE_PATH = "input_file_path"
+        const val KEY_SUCCESS = "success"
+        const val KEY_RESULT_OR_ERROR = "result_or_error"
+        const val KEY_OUTPUT_FILE_PATH = "output_file_path"
+
+        private const val PAGE_READY_TIMEOUT_MS = 25_000L
+        private const val SEND_BUTTON_TIMEOUT_MS = 6_000L
+        private const val RESPONSE_START_TIMEOUT_MS = 90_000L
+        private const val GENERATION_TIMEOUT_MS = 120_000L
+    }
+}
+
+class WorkerAkun1Service : AccountWebViewService("akun_1")
+class WorkerAkun2Service : AccountWebViewService("akun_2")
+class WorkerAkun3Service : AccountWebViewService("akun_3")

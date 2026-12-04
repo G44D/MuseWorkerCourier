@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">MuseWorkerCourier</string>
+    <string name="default_group_chat_id">-5597488706</string>
+    <string name="notification_channel_id">muse_worker_courier_channel</string>
+    <string name="notification_channel_name">Muse Worker Service</string>
+</resources>

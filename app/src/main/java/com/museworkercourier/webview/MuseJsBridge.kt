@@ -215,13 +215,19 @@ object MuseJsBridge {
                         var anchor = anchors[a];
                         var href = anchor.getAttribute('href') || '';
                         if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) continue;
+                        var anchorTxt = (anchor.innerText || anchor.textContent || '').trim();
+                        var dlAttr = anchor.getAttribute('download') || '';
                         var hasDlAttr = anchor.hasAttribute('download');
                         var isBlobOrData = href.indexOf('blob:') === 0 || href.indexOf('data:') === 0;
-                        var isDownloadPath = /download|export|attachment|\/files\//i.test(href) || fileExtRe.test(href);
+                        var isDownloadPath = /download|export|attachment|\/files\//i.test(href) ||
+                            /download|unduh|\.mp4|\.webm|\.mov/i.test(anchorTxt) ||
+                            fileExtRe.test(href) ||
+                            fileExtRe.test(anchorTxt) ||
+                            fileExtRe.test(dlAttr);
                         if (hasDlAttr || isBlobOrData || isDownloadPath) {
                             downloadLinks.push({
                                 url: anchor.href || href,
-                                name: anchor.getAttribute('download') || (anchor.innerText || '').trim() || ''
+                                name: dlAttr || anchorTxt || ''
                             });
                         }
                     }
@@ -622,6 +628,44 @@ object MuseJsBridge {
                 }
             }
             return 'NOT_FOUND';
+        })();
+    """
+
+    const val AUTO_CLICK_ALLOW_UPLOAD_JS = """
+        (function() {
+            var allowRe = /^(izinkan|allow|yes,?\s*allow|confirm|setuju)$/i;
+            var contextRe = /(unggah|upload|tautan publik|public link|boone|file ini|this file)/i;
+            var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+            for (var d = 0; d < dialogs.length; d++) {
+                var dlg = dialogs[d];
+                var dText = (dlg.innerText || '');
+                if (!contextRe.test(dText)) continue;
+                var btns = dlg.querySelectorAll('button, [role="button"]');
+                for (var i = 0; i < btns.length; i++) {
+                    var b = btns[i];
+                    if (b.disabled) continue;
+                    var txt = (b.innerText || '').trim();
+                    var aria = (b.getAttribute('aria-label') || '').trim();
+                    if (allowRe.test(txt) || allowRe.test(aria)) {
+                        b.click();
+                        return 'CLICKED_ALLOW:' + (txt || aria);
+                    }
+                }
+            }
+            // Fallback: check any visible button whose exact text is Izinkan / Allow when upload context text is on page
+            if (contextRe.test(document.body ? (document.body.innerText || '') : '')) {
+                var allBtns = document.querySelectorAll('button');
+                for (var j = 0; j < allBtns.length; j++) {
+                    var ab = allBtns[j];
+                    if (ab.disabled) continue;
+                    var atxt = (ab.innerText || '').trim();
+                    if (allowRe.test(atxt)) {
+                        ab.click();
+                        return 'CLICKED_ALLOW:' + atxt;
+                    }
+                }
+            }
+            return 'NO_DIALOG';
         })();
     """
 }

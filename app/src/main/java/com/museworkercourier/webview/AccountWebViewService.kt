@@ -440,16 +440,17 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 val genStartMs = System.currentTimeMillis()
                 var phase2TimeoutMs = if (isVideoTask) VIDEO_GENERATION_TIMEOUT_MS else GENERATION_TIMEOUT_MS
                 while (System.currentTimeMillis() - genStartMs < phase2TimeoutMs) {
+                    tryAutoClickAllowUpload()
                     val state = readNewBubbleState(pollNewJs)
-                    if (!isVideoTask && (state.inlineVideos.isNotEmpty() || state.hasCanvas)) {
+                    if (!isVideoTask && (state.inlineVideos.isNotEmpty() || state.hasCanvas || state.downloadLinks.any { isVideoDownloadLink(it) })) {
                         isVideoTask = true
                         phase2TimeoutMs = VIDEO_GENERATION_TIMEOUT_MS
                         sendLog("Elemen video/kanvas terdeteksi, batas tunggu jawaban jadi 420 detik")
                     }
-                    val hasAnswerOrVideo = (state.hasNew && state.newText.isNotBlank()) ||
-                        state.inlineVideos.isNotEmpty() ||
-                        state.downloadLinks.isNotEmpty() ||
+                    val hasVideoResult = state.inlineVideos.isNotEmpty() ||
+                        state.downloadLinks.any { isVideoDownloadLink(it) } ||
                         capturedDownload != null
+                    val hasAnswerOrVideo = (state.hasNew && state.newText.isNotBlank()) || hasVideoResult
                     if (!state.generating && hasAnswerOrVideo) {
                         break
                     }
@@ -496,54 +497,64 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 val answerText = finalState.newText.ifBlank { "Video/media berhasil dibuat oleh Muse." }
                 sendLog("Jawaban teks dibaca: '${answerText.replace("\n", " ").take(60)}'")
 
-                // Poll for inline media (<img>, <video>, <canvas>, or download link) if none present yet
-                // For video tasks, wait up to remaining 420s budget; for text/image tasks, wait up to 30s
+                // Poll for media in the newest assistant message:
+                // - For video tasks: wait for video link (.mp4/.webm), <video>, <canvas>, or DownloadListener (NEVER stop at thumbnail <img>!)
+                // - For text/image tasks: wait up to 30s for inline <img> or download link
                 var extraNote: String? = null
-                if (capturedDownload == null &&
-                    finalState.downloadLinks.isEmpty() &&
-                    finalState.inlineImages.isEmpty() &&
-                    finalState.inlineVideos.isEmpty() &&
-                    !finalState.hasCanvas
-                ) {
+                val hasVideoReadyNow = capturedDownload != null ||
+                    finalState.inlineVideos.isNotEmpty() ||
+                    finalState.downloadLinks.any { isVideoDownloadLink(it) } ||
+                    finalState.hasCanvas
+                val needMediaWait = if (isVideoTask) {
+                    !hasVideoReadyNow
+                } else {
+                    capturedDownload == null &&
+                        finalState.downloadLinks.isEmpty() &&
+                        finalState.inlineImages.isEmpty() &&
+                        finalState.inlineVideos.isEmpty() &&
+                        !finalState.hasCanvas
+                }
+
+                if (needMediaWait) {
                     val waitMs = if (isVideoTask) {
                         (VIDEO_GENERATION_TIMEOUT_MS - (System.currentTimeMillis() - genStartMs))
                             .coerceAtLeast(IMAGE_WAIT_TIMEOUT_MS)
                     } else {
                         IMAGE_WAIT_TIMEOUT_MS
                     }
-                    sendLog("Menunggu media/gambar/video di pesan terbaru (maks ${waitMs / 1000} detik)...")
+                    sendLog("Menunggu ${if (isVideoTask) "video/tautan MP4" else "media/gambar"} di pesan terbaru (maks ${waitMs / 1000} detik)...")
                     val mediaDeadline = System.currentTimeMillis() + waitMs
                     while (System.currentTimeMillis() < mediaDeadline) {
+                        tryAutoClickAllowUpload()
                         delay(500L)
                         val polled = readNewBubbleState(pollNewJs)
-                        if (capturedDownload != null ||
-                            polled.downloadLinks.isNotEmpty() ||
-                            polled.inlineImages.isNotEmpty() ||
+                        val foundVideo = capturedDownload != null ||
                             polled.inlineVideos.isNotEmpty() ||
+                            polled.downloadLinks.any { isVideoDownloadLink(it) } ||
                             polled.hasCanvas
-                        ) {
+                        val foundAnyMedia = foundVideo ||
+                            (!isVideoTask && (polled.downloadLinks.isNotEmpty() || polled.inlineImages.isNotEmpty()))
+                        if (foundAnyMedia) {
                             finalState = polled
                             break
                         }
                     }
-                    if (capturedDownload == null &&
-                        finalState.downloadLinks.isEmpty() &&
-                        finalState.inlineImages.isEmpty() &&
+                    val stillNoVideo = capturedDownload == null &&
                         finalState.inlineVideos.isEmpty() &&
+                        finalState.downloadLinks.none { isVideoDownloadLink(it) } &&
                         !finalState.hasCanvas
-                    ) {
-                        if (isVideoTask) {
-                            extraNote = "[Info: Tidak ada video yang muncul di pesan terbaru dalam batas tunggu.]"
-                            sendLog("Tidak ada video di pesan terbaru dalam batas tunggu, lanjut kirim RESULT teks")
-                        } else {
-                            sendLog("Tidak ada media/gambar/video dalam 30 detik, lanjut kirim RESULT teks")
-                        }
+                    if (isVideoTask && stillNoVideo) {
+                        extraNote = "[Info: Tidak ada video maupun tautan unduh video yang muncul di pesan terbaru dalam batas tunggu.]"
+                        sendLog("Tidak ada video/tautan MP4 dalam batas tunggu, lanjut kirim RESULT teks")
+                    } else if (!isVideoTask && capturedDownload == null && finalState.downloadLinks.isEmpty() && finalState.inlineImages.isEmpty()) {
+                        sendLog("Tidak ada media/gambar/video dalam 30 detik, lanjut kirim RESULT teks")
                     }
                 }
 
                 // Path 2: Interactive canvas animation (Three.js + Download Video .webm)
                 if (capturedDownload == null &&
                     finalState.inlineVideos.isEmpty() &&
+                    finalState.downloadLinks.none { isVideoDownloadLink(it) } &&
                     finalState.hasCanvas
                 ) {
                     extraNote = handleCanvasVideoRecording()
@@ -551,8 +562,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     finalState = readNewBubbleState(pollNewJs)
                 }
 
-                // Resolve output file (Path 1 direct <video>, Path 2 capturedDownload .webm, inline <img>, or downloadLink)
-                val outputFilePath = resolveOutputFileIfAny(finalState)
+                // Resolve output file (NEVER return thumbnail <img> on a video task!)
+                val outputFilePath = resolveOutputFileIfAny(finalState, isVideoTask)
                 val finalText = if (outputFilePath == null && !extraNote.isNullOrBlank()) {
                     "$answerText\n\n$extraNote"
                 } else {
@@ -634,50 +645,85 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         return null
     }
 
-    private suspend fun resolveOutputFileIfAny(finalState: NewBubbleState): String? {
+    private suspend fun tryAutoClickAllowUpload() {
+        val res = evaluateJsString(MuseJsBridge.AUTO_CLICK_ALLOW_UPLOAD_JS)
+        if (res.startsWith("CLICKED_ALLOW")) {
+            sendLog("Dialog izin unggah ditemukan, menekan tombol Izinkan ($res)")
+            delay(500L)
+        }
+    }
+
+    private fun isVideoDownloadLink(link: DownloadLink): Boolean {
+        val u = link.url.lowercase()
+        val n = link.name.lowercase()
+        return u.contains(".mp4") || u.contains(".webm") || u.contains(".mov") ||
+            n.contains(".mp4") || n.contains(".webm") || n.contains(".mov") ||
+            u.contains("video") || n.contains("video")
+    }
+
+    private fun ensureMp4Filename(rawName: String): String {
+        val cleaned = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return when {
+            cleaned.endsWith(".mp4", ignoreCase = true) -> cleaned
+            cleaned.endsWith(".webm", ignoreCase = true) ||
+                cleaned.endsWith(".mov", ignoreCase = true) ||
+                cleaned.endsWith(".bin", ignoreCase = true) ->
+                "${cleaned.substringBeforeLast('.')}.mp4"
+            cleaned.contains('.') -> "${cleaned.substringBeforeLast('.')}.mp4"
+            else -> "$cleaned.mp4"
+        }
+    }
+
+    private suspend fun resolveOutputFileIfAny(
+        finalState: NewBubbleState,
+        isVideoTask: Boolean
+    ): String? {
         val dl = capturedDownload
-        val link = finalState.downloadLinks.firstOrNull()
+        val videoLink = finalState.downloadLinks.firstOrNull { isVideoDownloadLink(it) }
         val inlineVid = finalState.inlineVideos.firstOrNull()
-        val inlineImg = finalState.inlineImages.firstOrNull()
+        val otherLink = if (!isVideoTask) finalState.downloadLinks.firstOrNull() else null
+        val inlineImg = if (!isVideoTask) finalState.inlineImages.firstOrNull() else null
 
         if (dl != null) {
             sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(60)}")
+        } else if (videoLink != null) {
+            sendLog("Tautan unduh MP4 ditemukan: name='${videoLink.name}', url=${videoLink.url.take(60)}")
         } else if (inlineVid != null) {
             sendLog(
                 "Video ditemukan di pesan terbaru: ${inlineVid.width}x${inlineVid.height}, durasi=${String.format(java.util.Locale.US, "%.1f", inlineVid.duration)}s, src=${inlineVid.src.take(60)}"
             )
+        } else if (otherLink != null) {
+            sendLog("File unduhan ditemukan: ${otherLink.url.take(60)}")
         } else if (inlineImg != null) {
             sendLog(
                 "Gambar inline ditemukan (${finalState.inlineImages.size}): ${inlineImg.width}x${inlineImg.height}, src=${inlineImg.src.take(60)}"
             )
-        } else if (link != null) {
-            sendLog("File unduhan ditemukan: ${link.url.take(60)}")
         } else {
             return null
         }
 
-        val targetUrl = dl?.url ?: inlineVid?.src ?: link?.url ?: inlineImg?.src ?: return null
+        val targetUrl = dl?.url ?: videoLink?.url ?: inlineVid?.src ?: otherLink?.url ?: inlineImg?.src ?: return null
+        val isVideoOutput = dl != null || videoLink != null || inlineVid != null
         val suggestedName = when {
             dl != null -> {
                 val guessed = URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
-                if (dl.mimeType.contains("webm", ignoreCase = true) && !guessed.endsWith(".webm", ignoreCase = true)) {
-                    "${guessed.substringBeforeLast('.')}.webm"
-                } else if (guessed == "downloadfile.bin" || guessed.isBlank()) {
-                    "muse_video_${System.currentTimeMillis()}.webm"
+                val base = if (guessed == "downloadfile.bin" || guessed.isBlank()) {
+                    "muse_video_${System.currentTimeMillis()}.mp4"
                 } else {
                     guessed
                 }
-            }
-            inlineVid != null -> {
-                val lower = inlineVid.src.lowercase()
-                val ext = when {
-                    lower.contains(".mp4") || lower.contains("video/mp4") -> "mp4"
-                    lower.contains(".mov") -> "mov"
-                    else -> "webm"
+                if (isVideoTask || dl.mimeType.contains("video", ignoreCase = true) || base.endsWith(".webm", ignoreCase = true)) {
+                    ensureMp4Filename(base)
+                } else {
+                    base
                 }
-                "muse_video_${System.currentTimeMillis()}.$ext"
             }
-            link != null && link.name.isNotBlank() -> link.name
+            videoLink != null -> {
+                val raw = videoLink.name.ifBlank { "muse_video_${System.currentTimeMillis()}.mp4" }
+                ensureMp4Filename(raw)
+            }
+            inlineVid != null -> "muse_video_${System.currentTimeMillis()}.mp4"
+            otherLink != null && otherLink.name.isNotBlank() -> otherLink.name
             inlineImg != null -> "muse_image_${System.currentTimeMillis()}.png"
             else -> "muse_output"
         }
@@ -732,9 +778,17 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
             null
         }
 
-        if (savedFile != null && savedFile.exists() && savedFile.length() > 0L) {
-            sendLog("File/gambar diunduh (${savedFile.name}, ${savedFile.length()} bytes)")
-            return savedFile.absolutePath
+        val finalSavedFile = if (savedFile != null && savedFile.exists() && isVideoOutput && !savedFile.name.endsWith(".mp4", ignoreCase = true)) {
+            val mp4File = File(savedFile.parentFile, ensureMp4Filename(savedFile.name))
+            if (savedFile.renameTo(mp4File)) mp4File else savedFile
+        } else {
+            savedFile
+        }
+
+        if (finalSavedFile != null && finalSavedFile.exists() && finalSavedFile.length() > 0L) {
+            val kind = if (isVideoOutput) "File MP4" else "File/gambar"
+            sendLog("$kind diunduh (${finalSavedFile.name}, ${finalSavedFile.length()} bytes)")
+            return finalSavedFile.absolutePath
         }
         sendLog("Gagal menyimpan file/gambar output, fallback ke RESULT teks")
         return null

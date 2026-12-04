@@ -10,7 +10,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.SystemClock
 import android.util.Base64
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -57,6 +59,41 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     @Volatile
     private var capturedDownload: CapturedDownload? = null
 
+    @Volatile
+    private var activeReplyTo: Messenger? = null
+
+    @Volatile
+    private var activeRequestId: String = ""
+
+    private fun sendLog(message: String) {
+        val replyTo = activeReplyTo ?: return
+        val reqId = activeRequestId
+        if (reqId.isBlank()) return
+        val msg = Message.obtain(null, MSG_TASK_LOG).apply {
+            data = Bundle().apply {
+                putString(KEY_REQUEST_ID, reqId)
+                putString(KEY_LOG_MESSAGE, "[$accountId] $message")
+            }
+        }
+        try {
+            replyTo.send(msg)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun dispatchTouchTap(cssX: Double, cssY: Double) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val viewX = (cssX * density).toFloat().coerceIn(1f, 1079f)
+        val viewY = (cssY * density).toFloat().coerceIn(1f, 1919f)
+        val downTime = SystemClock.uptimeMillis()
+        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, viewX, viewY, 0)
+        val upEvent = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, viewX, viewY, 0)
+        webView.dispatchTouchEvent(downEvent)
+        webView.dispatchTouchEvent(upEvent)
+        downEvent.recycle()
+        upEvent.recycle()
+    }
+
     private data class CapturedDownload(
         val url: String,
         val userAgent: String,
@@ -91,12 +128,16 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     filePathCallback: ValueCallback<Array<Uri>>?,
                     fileChooserParams: FileChooserParams?
                 ): Boolean {
+                    val accept = fileChooserParams?.acceptTypes?.joinToString(",").orEmpty()
+                    sendLog("onShowFileChooser dipanggil (accept='$accept')")
                     val file = pendingUploadFile
                     pendingUploadFile = null
                     if (file != null && file.exists()) {
                         fileChooserConsumed = true
                         filePathCallback?.onReceiveValue(arrayOf(Uri.fromFile(file)))
+                        sendLog("File dipilih ke WebView: ${file.name}")
                     } else {
+                        sendLog("onShowFileChooser: tidak ada pendingUploadFile")
                         filePathCallback?.onReceiveValue(null)
                     }
                     return true
@@ -149,7 +190,11 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
             val inputFilePath = msg.data.getString(KEY_INPUT_FILE_PATH)
 
             serviceScope.launch {
+                activeReplyTo = replyTo
+                activeRequestId = requestId
                 val execResult = executePromptOnMuse(prompt, inputFilePath)
+                activeReplyTo = null
+                activeRequestId = ""
                 val replyMsg = Message.obtain(null, MSG_TASK_RESULT).apply {
                     data = Bundle().apply {
                         putString(KEY_REQUEST_ID, requestId)
@@ -235,24 +280,75 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     pendingUploadFile = file
                     fileChooserConsumed = false
 
-                    val attachRes1 = evaluateJsString(MuseJsBridge.TRIGGER_FILE_ATTACH_JS)
-                    if (attachRes1.startsWith("CLICKED_BTN")) {
-                        delay(500L)
-                        if (!fileChooserConsumed) {
-                            evaluateJsString(MuseJsBridge.TRIGGER_FILE_ATTACH_JS)
+                    val targetsRaw = evaluateJsString(MuseJsBridge.FIND_ATTACH_TARGETS_JS)
+                    val targetsObj = try {
+                        JSONObject(targetsRaw)
+                    } catch (_: Throwable) {
+                        JSONObject()
+                    }
+                    val attachBtn = targetsObj.optJSONObject("attachBtn")
+                    val fileInput = targetsObj.optJSONObject("fileInput")
+
+                    val btnDesc = attachBtn?.let {
+                        "tag=${it.optString("tag")}, id=${it.optString("id")}, aria=${it.optString("aria")}, testId=${it.optString("testId")}, class=${it.optString("className")}, rect=(${it.optDouble("left").toInt()},${it.optDouble("top").toInt()},${it.optDouble("width").toInt()}x${it.optDouble("height").toInt()})"
+                    } ?: "null"
+                    val inputDesc = fileInput?.let {
+                        "tag=${it.optString("tag")}, type=${it.optString("type")}, id=${it.optString("id")}, class=${it.optString("className")}, rect=(${it.optDouble("left").toInt()},${it.optDouble("top").toInt()},${it.optDouble("width").toInt()}x${it.optDouble("height").toInt()})"
+                    } ?: "null"
+
+                    sendLog("Elemen upload ditemukan | attachBtn=[$btnDesc] | fileInput=[$inputDesc]")
+
+                    // Strategy 1: Real MotionEvent touch on visible attach button (carries user gesture)
+                    if (attachBtn != null && attachBtn.optDouble("width", 0.0) > 0.0) {
+                        val cx = attachBtn.optDouble("left") + attachBtn.optDouble("width") / 2.0
+                        val cy = attachBtn.optDouble("top") + attachBtn.optDouble("height") / 2.0
+                        sendLog("Tap attachBtn via MotionEvent di (${cx.toInt()}, ${cy.toInt()})")
+                        dispatchTouchTap(cx, cy)
+                        val d1 = System.currentTimeMillis() + 2_500L
+                        while (!fileChooserConsumed && System.currentTimeMillis() < d1) {
+                            delay(200L)
                         }
                     }
 
-                    val attachDeadline = System.currentTimeMillis() + 6_000L
-                    while (!fileChooserConsumed && System.currentTimeMillis() < attachDeadline) {
-                        delay(250L)
+                    // Strategy 2: Move hidden input[type="file"] into viewport & tap via real MotionEvent
+                    if (!fileChooserConsumed) {
+                        val prepRaw = evaluateJsString(MuseJsBridge.PREPARE_FILE_INPUT_FOR_TAP_JS)
+                        val prepObj = try {
+                            JSONObject(prepRaw)
+                        } catch (_: Throwable) {
+                            JSONObject()
+                        }
+                        if (prepObj.optBoolean("found", false)) {
+                            val cx = prepObj.optDouble("left", 16.0) + prepObj.optDouble("width", 64.0) / 2.0
+                            val cy = prepObj.optDouble("top", 16.0) + prepObj.optDouble("height", 64.0) / 2.0
+                            sendLog("Tap input[type=file] via MotionEvent di (${cx.toInt()}, ${cy.toInt()})")
+                            dispatchTouchTap(cx, cy)
+                            val d2 = System.currentTimeMillis() + 2_500L
+                            while (!fileChooserConsumed && System.currentTimeMillis() < d2) {
+                                delay(200L)
+                            }
+                        } else {
+                            sendLog("PREPARE_FILE_INPUT: input[type=file] tidak ditemukan di DOM")
+                        }
                     }
+
+                    // Strategy 3: Fallback JS input.click()
+                    if (!fileChooserConsumed) {
+                        val jsClickRes = evaluateJsString(MuseJsBridge.TRIGGER_FILE_ATTACH_JS)
+                        sendLog("Fallback JS click: $jsClickRes")
+                        val d3 = System.currentTimeMillis() + 2_000L
+                        while (!fileChooserConsumed && System.currentTimeMillis() < d3) {
+                            delay(200L)
+                        }
+                    }
+
+                    evaluateJsString(MuseJsBridge.RESTORE_FILE_INPUT_JS)
                     pendingUploadFile = null
 
                     if (!fileChooserConsumed) {
                         return@withContext ExecResult(
                             false,
-                            "Gagal melampirkan file ke muse.ai ($accountId): kontrol upload tidak memicu file chooser ($attachRes1)."
+                            "Gagal melampirkan file ke muse.ai ($accountId): onShowFileChooser tidak terpanggil. attachBtn=[$btnDesc], fileInput=[$inputDesc]"
                         )
                     }
 
@@ -514,6 +610,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     companion object {
         const val MSG_EXECUTE_TASK = 1
         const val MSG_TASK_RESULT = 2
+        const val MSG_TASK_LOG = 3
 
         const val KEY_REQUEST_ID = "request_id"
         const val KEY_PROMPT = "prompt"
@@ -521,6 +618,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val KEY_SUCCESS = "success"
         const val KEY_RESULT_OR_ERROR = "result_or_error"
         const val KEY_OUTPUT_FILE_PATH = "output_file_path"
+        const val KEY_LOG_MESSAGE = "log_message"
 
         private const val PAGE_READY_TIMEOUT_MS = 25_000L
         private const val SEND_BUTTON_TIMEOUT_MS = 6_000L

@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import com.museworkercourier.data.ActivityLogger
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
@@ -66,18 +67,30 @@ class WebViewTaskRunner(private val context: Context) {
 
         val replyHandler = object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
-                if (msg.what == AccountWebViewService.MSG_TASK_RESULT) {
-                    val respId = msg.data.getString(AccountWebViewService.KEY_REQUEST_ID)
-                    if (respId == requestId) {
-                        val ok = msg.data.getBoolean(AccountWebViewService.KEY_SUCCESS, false)
-                        val text = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
-                        val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
-                        safeUnbind()
-                        if (cont.isActive) {
-                            if (ok) {
-                                cont.resume(Result.success(WebViewResult(text, outPath)))
-                            } else {
-                                cont.resume(Result.failure(RuntimeException(text)))
+                when (msg.what) {
+                    AccountWebViewService.MSG_TASK_LOG -> {
+                        val respId = msg.data.getString(AccountWebViewService.KEY_REQUEST_ID)
+                        if (respId == requestId) {
+                            val logMsg = msg.data.getString(AccountWebViewService.KEY_LOG_MESSAGE).orEmpty()
+                            if (logMsg.isNotBlank()) {
+                                ActivityLogger.log(logMsg)
+                            }
+                        }
+                    }
+
+                    AccountWebViewService.MSG_TASK_RESULT -> {
+                        val respId = msg.data.getString(AccountWebViewService.KEY_REQUEST_ID)
+                        if (respId == requestId) {
+                            val ok = msg.data.getBoolean(AccountWebViewService.KEY_SUCCESS, false)
+                            val text = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
+                            val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
+                            safeUnbind()
+                            if (cont.isActive) {
+                                if (ok) {
+                                    cont.resume(Result.success(WebViewResult(text, outPath)))
+                                } else {
+                                    cont.resume(Result.failure(RuntimeException(text)))
+                                }
                             }
                         }
                     }

@@ -227,13 +227,26 @@ object MuseJsBridge {
         """.trimIndent()
     }
 
-    const val TRIGGER_FILE_ATTACH_JS = """
+    const val FIND_ATTACH_TARGETS_JS = """
         (function() {
-            var fileInput = document.querySelector('input[type="file"]');
-            if (fileInput) {
-                fileInput.click();
-                return 'CLICKED_INPUT';
+            function describeEl(el) {
+                if (!el) return null;
+                var r = el.getBoundingClientRect();
+                return {
+                    tag: el.tagName || '',
+                    type: el.type || '',
+                    id: el.id || '',
+                    className: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+                    aria: el.getAttribute('aria-label') || '',
+                    testId: el.getAttribute('data-testid') || '',
+                    left: r.left,
+                    top: r.top,
+                    width: r.width,
+                    height: r.height
+                };
             }
+
+            var fileInput = document.querySelector('input[type="file"]');
             var attachSelectors = [
                 'button[data-testid*="attach" i]',
                 'button[data-testid*="upload" i]',
@@ -242,16 +255,97 @@ object MuseJsBridge {
                 'button[aria-label*="file" i]',
                 'button[aria-label*="lampir" i]',
                 'button[aria-label*="unggah" i]',
-                'button[aria-label*="add" i]'
+                'button[aria-label*="add" i]',
+                'button[aria-label*="plus" i]'
             ];
+            var attachBtn = null;
             for (var i = 0; i < attachSelectors.length; i++) {
-                var btn = document.querySelector(attachSelectors[i]);
-                if (btn && !btn.disabled) {
-                    btn.click();
-                    return 'CLICKED_BTN:' + attachSelectors[i];
+                var b = document.querySelector(attachSelectors[i]);
+                if (b && !b.disabled) {
+                    var br = b.getBoundingClientRect();
+                    if (br.width > 0 && br.height > 0) {
+                        attachBtn = b;
+                        break;
+                    }
                 }
             }
-            return 'NO_ATTACH_CONTROL';
+            if (!attachBtn) {
+                var ta = document.querySelector('textarea');
+                var composer = ta ? (ta.closest('form') || (ta.parentElement && ta.parentElement.parentElement) || ta.parentElement) : null;
+                if (composer) {
+                    var btns = composer.querySelectorAll('button');
+                    for (var j = 0; j < btns.length; j++) {
+                        var cb = btns[j];
+                        var aria = (cb.getAttribute('aria-label') || '').toLowerCase();
+                        var tid = (cb.getAttribute('data-testid') || '').toLowerCase();
+                        if (aria.indexOf('send') !== -1 || aria.indexOf('kirim') !== -1 || aria.indexOf('stop') !== -1 || tid.indexOf('send') !== -1 || tid.indexOf('stop') !== -1) continue;
+                        var cbr = cb.getBoundingClientRect();
+                        if (!cb.disabled && cbr.width > 0 && cbr.height > 0) {
+                            attachBtn = cb;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return JSON.stringify({
+                fileInput: describeEl(fileInput),
+                attachBtn: describeEl(attachBtn)
+            });
+        })();
+    """
+
+    const val PREPARE_FILE_INPUT_FOR_TAP_JS = """
+        (function() {
+            var el = document.querySelector('input[type="file"]');
+            if (!el) return JSON.stringify({ found: false });
+            el.setAttribute('data-prev-style', el.getAttribute('style') || '');
+            el.style.position = 'fixed';
+            el.style.left = '16px';
+            el.style.top = '16px';
+            el.style.width = '64px';
+            el.style.height = '64px';
+            el.style.display = 'block';
+            el.style.visibility = 'visible';
+            el.style.opacity = '0.01';
+            el.style.zIndex = '2147483647';
+            el.style.pointerEvents = 'auto';
+            var r = el.getBoundingClientRect();
+            return JSON.stringify({
+                found: true,
+                tag: el.tagName || '',
+                type: el.type || '',
+                id: el.id || '',
+                className: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height
+            });
+        })();
+    """
+
+    const val RESTORE_FILE_INPUT_JS = """
+        (function() {
+            var el = document.querySelector('input[type="file"]');
+            if (!el) return;
+            if (el.hasAttribute('data-prev-style')) {
+                var prev = el.getAttribute('data-prev-style');
+                if (prev) el.setAttribute('style', prev);
+                else el.removeAttribute('style');
+                el.removeAttribute('data-prev-style');
+            }
+        })();
+    """
+
+    const val TRIGGER_FILE_ATTACH_JS = """
+        (function() {
+            var fileInput = document.querySelector('input[type="file"]');
+            if (fileInput) {
+                fileInput.click();
+                return 'CLICKED_INPUT';
+            }
+            return 'NO_INPUT';
         })();
     """
 

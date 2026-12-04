@@ -399,14 +399,24 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         "Gagal mengirim prompt ke muse.ai ($accountId): prompt tidak muncul di chat"
                     )
                 }
-                sendLog("Prompt muncul di chat, menunggu jawaban Muse...")
+                val isVideoTaskPrompt = isVideoPrompt(prompt)
+                var isVideoTask = isVideoTaskPrompt
+                if (isVideoTaskPrompt) {
+                    sendLog("Tugas video terdeteksi, batas tunggu jawaban 420 detik")
+                } else {
+                    sendLog("Prompt muncul di chat, menunggu jawaban Muse (maks 120 detik)...")
+                }
 
-                // Phase 1: Wait up to 90s for generation to start OR for a new assistant bubble to appear
+                // Phase 1: Wait for generation to start OR for a new assistant bubble / media to appear
+                val phase1TimeoutMs = if (isVideoTask) VIDEO_GENERATION_TIMEOUT_MS else RESPONSE_START_TIMEOUT_MS
                 var started = false
-                val startDeadline = System.currentTimeMillis() + RESPONSE_START_TIMEOUT_MS
+                val startDeadline = System.currentTimeMillis() + phase1TimeoutMs
                 while (System.currentTimeMillis() < startDeadline) {
                     val state = readNewBubbleState(pollNewJs)
-                    if (state.generating || state.hasNew) {
+                    if (state.inlineVideos.isNotEmpty() || state.hasCanvas) {
+                        isVideoTask = true
+                    }
+                    if (state.generating || state.hasNew || state.inlineVideos.isNotEmpty() || state.hasCanvas || state.downloadLinks.isNotEmpty() || capturedDownload != null) {
                         started = true
                         break
                     }
@@ -414,17 +424,33 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 }
 
                 if (!started) {
-                    return@withContext ExecResult(
-                        false,
-                        "Timeout 90 detik menunggu pesan asisten baru dari muse.ai ($accountId, pesan_lama=$oldCount)."
-                    )
+                    return@withContext if (isVideoTask) {
+                        val msg = "[Info: Tugas video menunggu 420 detik di $accountId, namun belum ada video maupun jawaban baru dari muse.ai.]"
+                        sendLog("Timeout 420 detik: tidak ada video/jawaban baru")
+                        ExecResult(true, msg)
+                    } else {
+                        ExecResult(
+                            false,
+                            "Timeout 90 detik menunggu pesan asisten baru dari muse.ai ($accountId, pesan_lama=$oldCount)."
+                        )
+                    }
                 }
 
-                // Phase 2: Wait up to 300s until generation finishes AND the NEW assistant bubble has text
-                val genDeadline = System.currentTimeMillis() + GENERATION_TIMEOUT_MS
-                while (System.currentTimeMillis() < genDeadline) {
+                // Phase 2: Poll until generation finishes AND new answer/video is present (120s text / 420s video)
+                val genStartMs = System.currentTimeMillis()
+                var phase2TimeoutMs = if (isVideoTask) VIDEO_GENERATION_TIMEOUT_MS else GENERATION_TIMEOUT_MS
+                while (System.currentTimeMillis() - genStartMs < phase2TimeoutMs) {
                     val state = readNewBubbleState(pollNewJs)
-                    if (!state.generating && state.hasNew && state.newText.isNotBlank()) {
+                    if (!isVideoTask && (state.inlineVideos.isNotEmpty() || state.hasCanvas)) {
+                        isVideoTask = true
+                        phase2TimeoutMs = VIDEO_GENERATION_TIMEOUT_MS
+                        sendLog("Elemen video/kanvas terdeteksi, batas tunggu jawaban jadi 420 detik")
+                    }
+                    val hasAnswerOrVideo = (state.hasNew && state.newText.isNotBlank()) ||
+                        state.inlineVideos.isNotEmpty() ||
+                        state.downloadLinks.isNotEmpty() ||
+                        capturedDownload != null
+                    if (!state.generating && hasAnswerOrVideo) {
                         break
                     }
                     delay(500L)
@@ -435,20 +461,40 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 var finalState = readNewBubbleState(pollNewJs)
                 CookieManager.getInstance().flush()
 
-                if (finalState.generating) {
-                    return@withContext ExecResult(
-                        false,
-                        "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
-                    )
+                val hasAnyMedia = capturedDownload != null ||
+                    finalState.downloadLinks.isNotEmpty() ||
+                    finalState.inlineImages.isNotEmpty() ||
+                    finalState.inlineVideos.isNotEmpty() ||
+                    finalState.hasCanvas
+
+                if (finalState.generating || (!finalState.hasNew && !hasAnyMedia)) {
+                    return@withContext if (isVideoTask) {
+                        val msg = "[Info: Tugas video menunggu 420 detik di $accountId, namun video atau jawaban baru belum selesai/tersedia dari muse.ai.]"
+                        sendLog("Timeout 420 detik tugas video: membalas RESULT penjelasan singkat")
+                        ExecResult(true, msg)
+                    } else {
+                        ExecResult(
+                            false,
+                            "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
+                        )
+                    }
                 }
-                if (!finalState.hasNew || finalState.newText.isBlank()) {
-                    return@withContext ExecResult(
-                        false,
-                        "Timeout: tidak ada pesan asisten baru setelah prompt dikirim ($accountId, pesan_lama=$oldCount, total=${finalState.totalCount})."
-                    )
+                if (finalState.newText.isBlank() && !hasAnyMedia) {
+                    return@withContext if (isVideoTask) {
+                        ExecResult(
+                            true,
+                            "[Info: Tugas video menunggu 420 detik di $accountId, namun tidak ada video maupun jawaban teks yang muncul.]"
+                        )
+                    } else {
+                        ExecResult(
+                            false,
+                            "Timeout: tidak ada pesan asisten baru setelah prompt dikirim ($accountId, pesan_lama=$oldCount, total=${finalState.totalCount})."
+                        )
+                    }
                 }
 
-                sendLog("Jawaban teks dibaca: '${finalState.newText.replace("\n", " ").take(60)}'")
+                val answerText = finalState.newText.ifBlank { "Video/media berhasil dibuat oleh Muse." }
+                sendLog("Jawaban teks dibaca: '${answerText.replace("\n", " ").take(60)}'")
 
                 // Poll up to 30s for inline media (<img>, <video>, <canvas>, or download link) if none present yet
                 if (capturedDownload == null &&
@@ -496,9 +542,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 // Resolve output file (Path 1 direct <video>, Path 2 capturedDownload .webm, inline <img>, or downloadLink)
                 val outputFilePath = resolveOutputFileIfAny(finalState)
                 val finalText = if (outputFilePath == null && !extraNote.isNullOrBlank()) {
-                    "${finalState.newText}\n\n$extraNote"
+                    "$answerText\n\n$extraNote"
                 } else {
-                    finalState.newText
+                    answerText
                 }
                 ExecResult(true, finalText, outputFilePath)
             } catch (t: Throwable) {
@@ -608,7 +654,15 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     guessed
                 }
             }
-            inlineVid != null -> "muse_video_${System.currentTimeMillis()}.webm"
+            inlineVid != null -> {
+                val lower = inlineVid.lowercase()
+                val ext = when {
+                    lower.contains(".mp4") || lower.contains("video/mp4") -> "mp4"
+                    lower.contains(".mov") -> "mov"
+                    else -> "webm"
+                }
+                "muse_video_${System.currentTimeMillis()}.$ext"
+            }
             link != null && link.name.isNotBlank() -> link.name
             inlineImg != null -> "muse_image_${System.currentTimeMillis()}.png"
             else -> "muse_output"
@@ -844,6 +898,10 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         }
     }
 
+    private fun isVideoPrompt(prompt: String): Boolean {
+        return VIDEO_PROMPT_REGEX.containsMatchIn(prompt)
+    }
+
     companion object {
         const val MSG_EXECUTE_TASK = 1
         const val MSG_TASK_RESULT = 2
@@ -857,11 +915,17 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val KEY_OUTPUT_FILE_PATH = "output_file_path"
         const val KEY_LOG_MESSAGE = "log_message"
 
+        private val VIDEO_PROMPT_REGEX = Regex(
+            """\b(video|animasi|animation|clip|movie|footage|mp4|webm|render\s+video|generate\s+(a\s+)?video|buat(kan)?\s+video)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
         private const val PAGE_READY_TIMEOUT_MS = 25_000L
         private const val SEND_BUTTON_TIMEOUT_MS = 6_000L
         private const val PROMPT_VERIFY_TIMEOUT_MS = 8_000L
         private const val RESPONSE_START_TIMEOUT_MS = 90_000L
         private const val GENERATION_TIMEOUT_MS = 120_000L
+        private const val VIDEO_GENERATION_TIMEOUT_MS = 420_000L
         private const val IMAGE_WAIT_TIMEOUT_MS = 30_000L
         private const val VIDEO_WAIT_TIMEOUT_MS = 180_000L
     }

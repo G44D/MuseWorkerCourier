@@ -179,33 +179,100 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
     private inner class IncomingHandler(looper: Looper) : Handler(looper) {
         override fun handleMessage(msg: Message) {
-            if (msg.what != MSG_EXECUTE_TASK) {
-                super.handleMessage(msg)
-                return
-            }
-
-            val replyTo = msg.replyTo ?: return
-            val prompt = msg.data.getString(KEY_PROMPT).orEmpty()
-            val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
-            val inputFilePath = msg.data.getString(KEY_INPUT_FILE_PATH)
-
-            serviceScope.launch {
-                activeReplyTo = replyTo
-                activeRequestId = requestId
-                val execResult = executePromptOnMuse(prompt, inputFilePath)
-                activeReplyTo = null
-                activeRequestId = ""
-                val replyMsg = Message.obtain(null, MSG_TASK_RESULT).apply {
-                    data = Bundle().apply {
-                        putString(KEY_REQUEST_ID, requestId)
-                        putBoolean(KEY_SUCCESS, execResult.success)
-                        putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
-                        putBoolean(KEY_IS_LOGGED_IN, execResult.isLoggedIn)
-                        execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
+            when (msg.what) {
+                MSG_CHECK_LOGIN -> {
+                    val replyTo = msg.replyTo ?: return
+                    val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
+                    serviceScope.launch {
+                        activeReplyTo = replyTo
+                        activeRequestId = requestId
+                        val (loggedIn, reason) = checkLoginStateOnMuse()
+                        activeReplyTo = null
+                        activeRequestId = ""
+                        val replyMsg = Message.obtain(null, MSG_CHECK_LOGIN_RESULT).apply {
+                            data = Bundle().apply {
+                                putString(KEY_REQUEST_ID, requestId)
+                                putBoolean(KEY_IS_LOGGED_IN, loggedIn)
+                                putString(KEY_RESULT_OR_ERROR, reason)
+                            }
+                        }
+                        try {
+                            replyTo.send(replyMsg)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
+
+                MSG_EXECUTE_TASK -> {
+                    val replyTo = msg.replyTo ?: return
+                    val prompt = msg.data.getString(KEY_PROMPT).orEmpty()
+                    val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
+                    val inputFilePath = msg.data.getString(KEY_INPUT_FILE_PATH)
+
+                    serviceScope.launch {
+                        activeReplyTo = replyTo
+                        activeRequestId = requestId
+                        val execResult = executePromptOnMuse(prompt, inputFilePath)
+                        activeReplyTo = null
+                        activeRequestId = ""
+                        val replyMsg = Message.obtain(null, MSG_TASK_RESULT).apply {
+                            data = Bundle().apply {
+                                putString(KEY_REQUEST_ID, requestId)
+                                putBoolean(KEY_SUCCESS, execResult.success)
+                                putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
+                                putBoolean(KEY_IS_LOGGED_IN, execResult.isLoggedIn)
+                                execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
+                            }
+                        }
+                        try {
+                            replyTo.send(replyMsg)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+
+                else -> super.handleMessage(msg)
+            }
+        }
+    }
+
+    private suspend fun checkLoginStateOnMuse(): Pair<Boolean, String> {
+        return withContext(Dispatchers.Main.immediate) {
+            try {
+                webView.onResume()
+                webView.resumeTimers()
+                webView.loadUrl(MuseJsBridge.MUSE_URL)
+
+                val deadline = System.currentTimeMillis() + LOGIN_CHECK_TIMEOUT_MS
+                var lastReason = "halaman belum termuat"
+                while (System.currentTimeMillis() < deadline) {
+                    val raw = evaluateJsString(MuseJsBridge.CHECK_LOGIN_STATE_JS)
+                    if (raw.isNotBlank()) {
+                        val obj = try {
+                            JSONObject(raw)
+                        } catch (_: Throwable) {
+                            JSONObject()
+                        }
+                        val status = obj.optString("status", "LOADING")
+                        val reason = obj.optString("reason", "")
+                        if (reason.isNotBlank()) lastReason = reason
+                        if (status == "LOGIN") {
+                            return@withContext true to lastReason
+                        }
+                        if (status == "EXPIRED") {
+                            return@withContext false to lastReason
+                        }
+                    }
+                    delay(500L)
+                }
+                false to "timeout cek login ($lastReason)"
+            } catch (t: Throwable) {
+                false to "error cek login (${t.message ?: t.javaClass.simpleName})"
+            } finally {
                 try {
-                    replyTo.send(replyMsg)
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.onPause()
                 } catch (_: Throwable) {
                 }
             }
@@ -1037,6 +1104,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val MSG_EXECUTE_TASK = 1
         const val MSG_TASK_RESULT = 2
         const val MSG_TASK_LOG = 3
+        const val MSG_CHECK_LOGIN = 4
+        const val MSG_CHECK_LOGIN_RESULT = 5
 
         const val KEY_REQUEST_ID = "request_id"
         const val KEY_PROMPT = "prompt"
@@ -1058,6 +1127,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         )
 
         private const val PAGE_READY_TIMEOUT_MS = 25_000L
+        private const val LOGIN_CHECK_TIMEOUT_MS = 20_000L
         private const val SEND_BUTTON_TIMEOUT_MS = 6_000L
         private const val PROMPT_VERIFY_TIMEOUT_MS = 8_000L
         private const val RESPONSE_START_TIMEOUT_MS = 90_000L

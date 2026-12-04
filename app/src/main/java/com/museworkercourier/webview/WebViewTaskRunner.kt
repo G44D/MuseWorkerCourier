@@ -29,6 +29,114 @@ class AccountLoginExpiredException(
 
 class WebViewTaskRunner(private val context: Context) {
 
+    suspend fun checkLoginStatus(slot: Int, accountName: String): Pair<Boolean, String> {
+        val appConfig = AppConfig(context)
+        val serviceClass = serviceClassForSlot(slot)
+            ?: return false to "Slot tidak valid: $slot"
+
+        return try {
+            withTimeout(30_000L) {
+                executeLoginCheckCall(appConfig, slot, accountName, serviceClass)
+            }
+        } catch (t: Throwable) {
+            false to (t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private fun serviceClassForSlot(slot: Int): Class<*>? = when (slot) {
+        1 -> WorkerSlot1Service::class.java
+        2 -> WorkerSlot2Service::class.java
+        3 -> WorkerSlot3Service::class.java
+        4 -> WorkerSlot4Service::class.java
+        5 -> WorkerSlot5Service::class.java
+        6 -> WorkerSlot6Service::class.java
+        7 -> WorkerSlot7Service::class.java
+        8 -> WorkerSlot8Service::class.java
+        9 -> WorkerSlot9Service::class.java
+        10 -> WorkerSlot10Service::class.java
+        else -> null
+    }
+
+    private suspend fun executeLoginCheckCall(
+        appConfig: AppConfig,
+        slot: Int,
+        accountName: String,
+        serviceClass: Class<*>
+    ): Pair<Boolean, String> = suspendCancellableCoroutine { cont ->
+        val requestId = UUID.randomUUID().toString()
+        var isUnbound = false
+        var serviceConnection: ServiceConnection? = null
+
+        fun safeUnbind() {
+            if (!isUnbound) {
+                isUnbound = true
+                serviceConnection?.let {
+                    try {
+                        context.unbindService(it)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        val replyHandler = object : Handler(Looper.getMainLooper()) {
+            override fun handleMessage(msg: Message) {
+                if (msg.what == AccountWebViewService.MSG_CHECK_LOGIN_RESULT &&
+                    msg.data.getString(AccountWebViewService.KEY_REQUEST_ID) == requestId
+                ) {
+                    val isLoggedIn = msg.data.getBoolean(AccountWebViewService.KEY_IS_LOGGED_IN, false)
+                    val reason = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
+                    val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
+                    appConfig.setAccountLoginStatus(slot, newStatus)
+                    safeUnbind()
+                    if (cont.isActive) {
+                        cont.resume(isLoggedIn to reason)
+                    }
+                }
+            }
+        }
+        val replyMessenger = Messenger(replyHandler)
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val remoteMessenger = Messenger(service)
+                val message = Message.obtain(null, AccountWebViewService.MSG_CHECK_LOGIN).apply {
+                    replyTo = replyMessenger
+                    data = Bundle().apply {
+                        putString(AccountWebViewService.KEY_REQUEST_ID, requestId)
+                    }
+                }
+                try {
+                    remoteMessenger.send(message)
+                } catch (t: Throwable) {
+                    safeUnbind()
+                    if (cont.isActive) {
+                        cont.resume(false to (t.message ?: "IPC error"))
+                    }
+                }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                safeUnbind()
+                if (cont.isActive) {
+                    cont.resume(false to "WebView service terputus")
+                }
+            }
+        }
+
+        serviceConnection = conn
+        cont.invokeOnCancellation { safeUnbind() }
+
+        val intent = Intent(context, serviceClass)
+        val bound = context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        if (!bound) {
+            safeUnbind()
+            if (cont.isActive) {
+                cont.resume(false to "Gagal bind ke ${serviceClass.simpleName}")
+            }
+        }
+    }
+
     suspend fun runPrompt(
         accountId: String,
         prompt: String,

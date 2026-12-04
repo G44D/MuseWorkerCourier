@@ -26,6 +26,7 @@ import com.museworkercourier.data.AppConfig
 import com.museworkercourier.data.MuseAccount
 import com.museworkercourier.databinding.ActivityMainBinding
 import com.museworkercourier.databinding.ItemAccountBinding
+import com.museworkercourier.webview.WebViewTaskRunner
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -46,10 +47,13 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             val slot = result.data?.getIntExtra(LoginWebViewActivity.EXTRA_ACCOUNT_SLOT, -1) ?: -1
+            val verified = result.data?.getBooleanExtra(LoginWebViewActivity.EXTRA_LOGIN_VERIFIED, false) ?: false
+            val reason = result.data?.getStringExtra(LoginWebViewActivity.EXTRA_LOGIN_REASON).orEmpty()
             if (slot in 1..AppConfig.MAX_ACCOUNTS) {
-                if (config.setAccountLoginStatus(slot, AppConfig.STATUS_LOGIN)) {
-                    ActivityLogger.log("Status login slot $slot diperbarui -> Login")
-                }
+                val status = if (verified) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
+                val label = if (verified) "Login" else "Logout/Expired"
+                config.setAccountLoginStatus(slot, status)
+                ActivityLogger.log("Cek status slot $slot setelah tutup WebView: $label ($reason)")
                 renderAccountsList()
             }
         }
@@ -70,6 +74,21 @@ class MainActivity : AppCompatActivity() {
         observeState()
         requestNotificationPermissionIfNeeded()
         requestBatteryOptimizationExemptionIfNeeded()
+        verifyAllAccountsOnStartup()
+    }
+
+    private fun verifyAllAccountsOnStartup() {
+        lifecycleScope.launch {
+            val runner = WebViewTaskRunner(applicationContext)
+            val accounts = config.getAccounts()
+            for (acc in accounts) {
+                ActivityLogger.log("Memeriksa status login '${acc.name}' (slot ${acc.slot})...")
+                val (loggedIn, reason) = runner.checkLoginStatus(acc.slot, acc.name)
+                val label = if (loggedIn) "Login" else "Logout/Expired"
+                ActivityLogger.log("Status '${acc.name}' (slot ${acc.slot}): $label ($reason)")
+                renderAccountsList()
+            }
+        }
     }
 
     private fun loadConfigToUi() {

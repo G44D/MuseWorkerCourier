@@ -14,6 +14,8 @@ import com.museworkercourier.data.MuseAccount
 import com.museworkercourier.databinding.ActivityLoginWebviewBinding
 import com.museworkercourier.webview.MuseJsBridge
 import com.museworkercourier.webview.WebViewConfigurator
+import org.json.JSONObject
+import org.json.JSONTokener
 
 abstract class LoginWebViewActivity(private val accountSuffix: String) : AppCompatActivity() {
 
@@ -35,12 +37,7 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
         val displayName = intent?.getStringExtra(EXTRA_ACCOUNT_NAME)?.ifBlank { null } ?: accountSuffix
         binding.tvLoginTitle.text = "Login Muse: $displayName"
         binding.btnDoneLogin.setOnClickListener {
-            CookieManager.getInstance().flush()
-            setResult(
-                RESULT_OK,
-                Intent().putExtra(EXTRA_ACCOUNT_SLOT, intent?.getIntExtra(EXTRA_ACCOUNT_SLOT, -1) ?: -1)
-            )
-            finish()
+            verifyAndFinish()
         }
 
         binding.loginWebView.apply {
@@ -55,11 +52,39 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
                 if (binding.loginWebView.canGoBack()) {
                     binding.loginWebView.goBack()
                 } else {
-                    CookieManager.getInstance().flush()
-                    finish()
+                    verifyAndFinish()
                 }
             }
         })
+    }
+
+    private fun verifyAndFinish() {
+        CookieManager.getInstance().flush()
+        val slot = intent?.getIntExtra(EXTRA_ACCOUNT_SLOT, -1) ?: -1
+        binding.loginWebView.evaluateJavascript(MuseJsBridge.CHECK_LOGIN_STATE_JS) { raw ->
+            var verified = false
+            var reason = "halaman login"
+            try {
+                val jsonStr = if (raw != null && raw != "null") {
+                    JSONTokener(raw).nextValue()?.toString().orEmpty()
+                } else ""
+                if (jsonStr.isNotBlank()) {
+                    val obj = JSONObject(jsonStr)
+                    verified = obj.optString("status") == "LOGIN"
+                    reason = obj.optString("reason", reason)
+                }
+            } catch (_: Throwable) {
+            }
+            setResult(
+                RESULT_OK,
+                Intent().apply {
+                    putExtra(EXTRA_ACCOUNT_SLOT, slot)
+                    putExtra(EXTRA_LOGIN_VERIFIED, verified)
+                    putExtra(EXTRA_LOGIN_REASON, reason)
+                }
+            )
+            finish()
+        }
     }
 
     override fun onPause() {
@@ -86,6 +111,8 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
     companion object {
         const val EXTRA_ACCOUNT_NAME = "extra_account_name"
         const val EXTRA_ACCOUNT_SLOT = "extra_account_slot"
+        const val EXTRA_LOGIN_VERIFIED = "extra_login_verified"
+        const val EXTRA_LOGIN_REASON = "extra_login_reason"
 
         fun createIntent(context: Context, account: MuseAccount): Intent {
             val cls = when (account.slot) {

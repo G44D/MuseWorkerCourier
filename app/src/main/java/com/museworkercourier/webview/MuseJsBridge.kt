@@ -27,11 +27,36 @@ object MuseJsBridge {
             var hasTextarea = !!document.querySelector('textarea');
             if (!hasTextarea) {
                 var bodyTxt = (document.body ? document.body.innerText : '') || '';
-                if (/(sign\s*in|log\s*in|masuk\s*ke\s*akun|continue\s*with\s*google)/i.test(bodyTxt)) {
+                if (/(login\s+atau\s+buat\s+akun|gunakan\s+telepon\s+atau\s+email|sign\s*in|log\s*in|create\s*(an\s*)?account|masuk\s*ke\s*akun|continue\s*with\s*google)/i.test(bodyTxt)) {
                     return true;
                 }
             }
             return false;
+        })();
+    """
+
+    const val CHECK_LOGIN_STATE_JS = """
+        (function() {
+            var url = (location.href || '').toLowerCase();
+            var hasShell = document.querySelector('[data-hatch-shell-hydration-state]') != null;
+            var hasTextarea = document.querySelector('textarea') != null;
+            var hasPwd = document.querySelector('input[type="password"]') != null;
+            var bodyTxt = (document.body ? (document.body.innerText || '') : '');
+            var loginRe = /(login\s+atau\s+buat\s+akun|gunakan\s+telepon\s+atau\s+email|sign\s*in|log\s*in|create\s*(an\s*)?account|masuk\s*ke\s*akun|continue\s*with\s*google)/i;
+
+            if (url.indexOf('/login') !== -1 || url.indexOf('/auth') !== -1 || url.indexOf('signin') !== -1) {
+                return JSON.stringify({ status: 'EXPIRED', reason: 'halaman login (' + url.slice(0, 60) + ')' });
+            }
+            if (hasPwd) {
+                return JSON.stringify({ status: 'EXPIRED', reason: 'halaman login (input password ditemukan)' });
+            }
+            if (hasShell && hasTextarea) {
+                return JSON.stringify({ status: 'LOGIN', reason: 'halaman chat termuat' });
+            }
+            if (!hasTextarea && loginRe.test(bodyTxt)) {
+                return JSON.stringify({ status: 'EXPIRED', reason: 'halaman login (Login atau buat akun / Sign in)' });
+            }
+            return JSON.stringify({ status: 'LOADING', reason: 'halaman masih memuat' });
         })();
     """
 

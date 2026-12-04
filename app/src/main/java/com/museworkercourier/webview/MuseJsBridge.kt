@@ -138,7 +138,7 @@ object MuseJsBridge {
             for (var m = 0; m < oldImgs.length; m++) {
                 oldImgs[m].setAttribute('data-courier-old', '1');
             }
-            var oldMedia = document.querySelectorAll('video, canvas');
+            var oldMedia = document.querySelectorAll('video, canvas, a[href], button, [role="button"]');
             for (var v = 0; v < oldMedia.length; v++) {
                 oldMedia[v].setAttribute('data-courier-old', '1');
             }
@@ -209,26 +209,67 @@ object MuseJsBridge {
                     newText = t;
 
                     var searchRoot = el.closest('div[class*="hatch-chat-group"]') || el;
-                    var anchors = searchRoot.querySelectorAll('a[href]');
+                    var anchorCandidates = [];
+                    var rootAnchors = searchRoot.querySelectorAll('a[href]');
+                    for (var ra = 0; ra < rootAnchors.length; ra++) anchorCandidates.push(rootAnchors[ra]);
+                    if (lastPromptEl) {
+                        var docAnchors = document.querySelectorAll('a[href]');
+                        for (var da = 0; da < docAnchors.length; da++) {
+                            var dAnchor = docAnchors[da];
+                            if (dAnchor.getAttribute('data-courier-old') === '1') continue;
+                            if (anchorCandidates.indexOf(dAnchor) !== -1) continue;
+                            if (lastPromptEl.compareDocumentPosition(dAnchor) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                                anchorCandidates.push(dAnchor);
+                            }
+                        }
+                    }
+
                     var fileExtRe = /\.(pdf|txt|csv|json|zip|tar|gz|png|jpe?g|webp|gif|svg|webm|mp4|mov|xlsx?|docx?|pptx?|py|js|ts|html|md|xml|apk|bin)(\?|#|$)/i;
-                    for (var a = 0; a < anchors.length; a++) {
-                        var anchor = anchors[a];
+                    var mp4NameRe = /([a-zA-Z0-9._-]+\.(mp4|webm|mov))/i;
+                    for (var a = 0; a < anchorCandidates.length; a++) {
+                        var anchor = anchorCandidates[a];
+                        if (anchor.getAttribute('data-courier-old') === '1') continue;
                         var href = anchor.getAttribute('href') || '';
                         if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) continue;
-                        var anchorTxt = (anchor.innerText || anchor.textContent || '').trim();
+                        var anchorTxt = (anchor.innerText || anchor.textContent || '').replace(/\s+/g, ' ').trim();
                         var dlAttr = anchor.getAttribute('download') || '';
                         var hasDlAttr = anchor.hasAttribute('download');
                         var isBlobOrData = href.indexOf('blob:') === 0 || href.indexOf('data:') === 0;
-                        var isDownloadPath = /download|export|attachment|\/files\//i.test(href) ||
+                        var isTextDownloadMp4 = /(download|unduh)/i.test(anchorTxt) && /\.(mp4|webm|mov)/i.test(anchorTxt);
+                        var isDownloadPath = isTextDownloadMp4 ||
+                            /download|export|attachment|\/files\//i.test(href) ||
                             /download|unduh|\.mp4|\.webm|\.mov/i.test(anchorTxt) ||
                             fileExtRe.test(href) ||
                             fileExtRe.test(anchorTxt) ||
                             fileExtRe.test(dlAttr);
                         if (hasDlAttr || isBlobOrData || isDownloadPath) {
+                            var nameMatch = anchorTxt.match(mp4NameRe);
+                            var extractedName = dlAttr || (nameMatch ? nameMatch[1] : '') || anchorTxt;
                             downloadLinks.push({
                                 url: anchor.href || href,
-                                name: dlAttr || anchorTxt || ''
+                                name: extractedName,
+                                rawText: anchorTxt.slice(0, 120)
                             });
+                        }
+                    }
+
+                    // Also check clickable cards/buttons whose text contains 'Download' and '.mp4'
+                    var cardRoots = [searchRoot];
+                    if (lastPromptEl) {
+                        var allBtns = document.querySelectorAll('button, [role="button"]');
+                        for (var cb = 0; cb < allBtns.length; cb++) {
+                            var cBtn = allBtns[cb];
+                            if (cBtn.getAttribute('data-courier-old') === '1') continue;
+                            if (!(lastPromptEl.compareDocumentPosition(cBtn) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+                            var cTxt = (cBtn.innerText || cBtn.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (/(download|unduh)/i.test(cTxt) && /\.(mp4|webm|mov)/i.test(cTxt)) {
+                                var cNameMatch = cTxt.match(mp4NameRe);
+                                downloadLinks.push({
+                                    url: 'CLICK_CARD:' + (cNameMatch ? cNameMatch[1] : 'video.mp4'),
+                                    name: cNameMatch ? cNameMatch[1] : 'video.mp4',
+                                    rawText: cTxt.slice(0, 120)
+                                });
+                            }
                         }
                     }
 
@@ -666,6 +707,22 @@ object MuseJsBridge {
                 }
             }
             return 'NO_DIALOG';
+        })();
+    """
+
+    const val CLICK_VIDEO_DOWNLOAD_CARD_JS = """
+        (function() {
+            var els = document.querySelectorAll('a[href], button, [role="button"]');
+            for (var i = els.length - 1; i >= 0; i--) {
+                var el = els[i];
+                if (el.getAttribute('data-courier-old') === '1') continue;
+                var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (/(download|unduh)/i.test(txt) && /\.(mp4|webm|mov)/i.test(txt)) {
+                    el.click();
+                    return 'CLICKED_CARD:' + txt.slice(0, 80);
+                }
+            }
+            return 'NO_CARD';
         })();
     """
 }

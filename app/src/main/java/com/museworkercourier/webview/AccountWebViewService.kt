@@ -654,11 +654,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     }
 
     private fun isVideoDownloadLink(link: DownloadLink): Boolean {
-        val u = link.url.lowercase()
-        val n = link.name.lowercase()
-        return u.contains(".mp4") || u.contains(".webm") || u.contains(".mov") ||
-            n.contains(".mp4") || n.contains(".webm") || n.contains(".mov") ||
-            u.contains("video") || n.contains("video")
+        val combined = "${link.name} ${link.rawText} ${link.url}"
+        return VIDEO_LINK_REGEX.containsMatchIn(combined)
     }
 
     private fun ensureMp4Filename(rawName: String): String {
@@ -685,9 +682,10 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val inlineImg = if (!isVideoTask) finalState.inlineImages.firstOrNull() else null
 
         if (dl != null) {
-            sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(60)}")
+            sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(80)}")
         } else if (videoLink != null) {
-            sendLog("Tautan unduh MP4 ditemukan: name='${videoLink.name}', url=${videoLink.url.take(60)}")
+            val labelText = videoLink.rawText.ifBlank { videoLink.name }
+            sendLog("Tautan unduh MP4 ditemukan: teks='$labelText', url=${videoLink.url.take(100)}")
         } else if (inlineVid != null) {
             sendLog(
                 "Video ditemukan di pesan terbaru: ${inlineVid.width}x${inlineVid.height}, durasi=${String.format(java.util.Locale.US, "%.1f", inlineVid.duration)}s, src=${inlineVid.src.take(60)}"
@@ -755,12 +753,46 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         null
                     }
                 }
+                targetUrl.startsWith("CLICK_CARD:") -> {
+                    capturedDownload = null
+                    val clickCardRes = evaluateJsString(MuseJsBridge.CLICK_VIDEO_DOWNLOAD_CARD_JS)
+                    sendLog("Mengklik kartu unduh video: $clickCardRes")
+                    val dlWait = System.currentTimeMillis() + 15_000L
+                    while (capturedDownload == null && System.currentTimeMillis() < dlWait) {
+                        delay(250L)
+                    }
+                    val cap = capturedDownload
+                    if (cap != null) {
+                        val cookie = CookieManager.getInstance().getCookie(cap.url).orEmpty()
+                        val ua = cap.userAgent.ifBlank { webView.settings.userAgentString.orEmpty() }
+                        downloadHttpFile(cap.url, cookie, ua, outDir, suggestedName)
+                    } else {
+                        null
+                    }
+                }
                 targetUrl.startsWith("http://") || targetUrl.startsWith("https://") -> {
                     val cookie = CookieManager.getInstance().getCookie(targetUrl).orEmpty()
                     val ua = dl?.userAgent?.ifBlank { null } ?: webView.settings.userAgentString.orEmpty()
                     val httpFile = downloadHttpFile(targetUrl, cookie, ua, outDir, suggestedName)
                     if (httpFile != null && httpFile.exists() && httpFile.length() > 0L) {
                         httpFile
+                    } else if (isVideoOutput) {
+                        // Link might be a viewer page or trigger JS download on click
+                        capturedDownload = null
+                        val clickCardRes = evaluateJsString(MuseJsBridge.CLICK_VIDEO_DOWNLOAD_CARD_JS)
+                        sendLog("Fallback klik tautan unduh di WebView: $clickCardRes")
+                        val dlWait = System.currentTimeMillis() + 15_000L
+                        while (capturedDownload == null && System.currentTimeMillis() < dlWait) {
+                            delay(250L)
+                        }
+                        val cap = capturedDownload
+                        if (cap != null) {
+                            val c2 = CookieManager.getInstance().getCookie(cap.url).orEmpty()
+                            val ua2 = cap.userAgent.ifBlank { ua }
+                            downloadHttpFile(cap.url, c2, ua2, outDir, suggestedName)
+                        } else {
+                            null
+                        }
                     } else if (inlineImg != null) {
                         captureImageViaCanvas(inlineImg.src, outDir, suggestedName)
                     } else {
@@ -835,7 +867,10 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         downloadHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return@withContext null
             val disp = resp.header("Content-Disposition")
-            val mime = resp.header("Content-Type")
+            val mime = resp.header("Content-Type") ?: ""
+            if (mime.contains("text/html", ignoreCase = true)) {
+                return@withContext null
+            }
             val guessed = URLUtil.guessFileName(url, disp, mime).ifBlank { fallbackName }
             val safeName = guessed.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val outFile = File(outDir, safeName)
@@ -847,7 +882,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
     private data class DownloadLink(
         val url: String,
-        val name: String
+        val name: String,
+        val rawText: String = ""
     )
 
     private data class InlineImage(
@@ -890,7 +926,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     val item = linksArr.optJSONObject(i) ?: continue
                     val u = item.optString("url", "")
                     if (u.isNotBlank()) {
-                        links.add(DownloadLink(u, item.optString("name", "")))
+                        links.add(DownloadLink(u, item.optString("name", ""), item.optString("rawText", "")))
                     }
                 }
             }
@@ -1001,6 +1037,11 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
         private val VIDEO_PROMPT_REGEX = Regex(
             """\b(video|animasi|animation|clip|movie|footage|mp4|webm|render\s+video|generate\s+(a\s+)?video|buat(kan)?\s+video)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val VIDEO_LINK_REGEX = Regex(
+            """(download|unduh).*?\.(mp4|webm|mov)|\.(mp4|webm|mov)|video""",
             RegexOption.IGNORE_CASE
         )
 

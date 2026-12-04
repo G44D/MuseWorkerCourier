@@ -16,6 +16,13 @@ object ActivityLogger {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    private val _accountStatusTick = MutableStateFlow(0)
+    val accountStatusTick: StateFlow<Int> = _accountStatusTick.asStateFlow()
+
+    fun notifyAccountStatusChanged() {
+        _accountStatusTick.value = _accountStatusTick.value + 1
+    }
+
     fun log(message: String) {
         val timestamp = synchronized(lock) { timeFormat.format(Date()) }
         val line = "[$timestamp] $message"

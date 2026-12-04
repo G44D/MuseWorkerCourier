@@ -17,6 +17,7 @@ import com.museworkercourier.data.ActivityLogger
 import com.museworkercourier.data.AppConfig
 import com.museworkercourier.telegram.TelegramClient
 import com.museworkercourier.ui.MainActivity
+import com.museworkercourier.webview.AccountLoginExpiredException
 import com.museworkercourier.webview.WebViewResult
 import com.museworkercourier.webview.WebViewTaskRunner
 import java.io.File
@@ -83,8 +84,25 @@ class CourierForegroundService : Service() {
         config.isWorkerEnabled = true
         _isRunning.value = true
 
+        val isSystemRestart = intent == null
+        val isBootStart = intent?.action == ACTION_BOOT_START
+
         if (pollerJob?.isActive != true) {
-            ActivityLogger.log("Worker v${getAppVersion()} dimulai (mode paralel per-akun). Group ID: ${config.groupChatId}")
+            val accCount = config.getAccounts().size
+            when {
+                isSystemRestart -> {
+                    ActivityLogger.log("Service di-restart otomatis oleh sistem (START_STICKY) | v${getAppVersion()}, $accCount akun")
+                    serviceScope.launch {
+                        sendTelegramAlert("🔄 MuseWorkerCourier v${getAppVersion()} di-restart otomatis oleh sistem dan kembali aktif polling.")
+                    }
+                }
+                isBootStart -> {
+                    ActivityLogger.log("Auto-start setelah boot: Worker v${getAppVersion()} dimulai ($accCount akun, Group ID: ${config.groupChatId})")
+                }
+                else -> {
+                    ActivityLogger.log("Service dimulai: Worker v${getAppVersion()} ($accCount akun, mode paralel per-akun). Group ID: ${config.groupChatId}")
+                }
+            }
             startPoller()
         }
 
@@ -114,6 +132,7 @@ class CourierForegroundService : Service() {
     private fun startPoller() {
         pollerJob = serviceScope.launch {
             var loggedFirstEmptyPoll = false
+            var consecutiveErrors = 0
             while (isActive) {
                 val token = config.botToken
                 val targetChatId = config.groupChatId
@@ -126,6 +145,11 @@ class CourierForegroundService : Service() {
                     val lastId = config.lastUpdateId
                     val offset = if (lastId > 0L) lastId + 1L else 0L
                     val updates = telegramClient.getUpdates(token, offset)
+
+                    if (consecutiveErrors > 0) {
+                        consecutiveErrors = 0
+                        ActivityLogger.log("Jaringan kembali normal, lanjut polling.")
+                    }
 
                     if (updates.isEmpty() && !loggedFirstEmptyPoll) {
                         loggedFirstEmptyPoll = true
@@ -176,8 +200,12 @@ class CourierForegroundService : Service() {
                         }
                     }
                 } catch (t: Throwable) {
-                    ActivityLogger.log("Polling error: ${t.message ?: t.javaClass.simpleName}")
-                    delay(5_000L)
+                    consecutiveErrors++
+                    val waitMs = if (consecutiveErrors == 1) 10_000L else 30_000L
+                    ActivityLogger.log(
+                        "Jaringan/Telegram putus (${t.message ?: t.javaClass.simpleName}) — coba lagi dalam ${waitMs / 1000} detik"
+                    )
+                    delay(waitMs)
                 }
             }
         }
@@ -224,7 +252,15 @@ class CourierForegroundService : Service() {
                 )
             }
 
-            val finalResult = executeWithOptionalDelegation(task, downloadedInputFile?.absolutePath)
+            val finalResult = try {
+                executeWithOptionalDelegation(task, downloadedInputFile?.absolutePath)
+            } catch (expired: AccountLoginExpiredException) {
+                throw expired
+            } catch (firstErr: Throwable) {
+                val errTxt = firstErr.message ?: firstErr.javaClass.simpleName
+                ActivityLogger.log("Percobaan ke-1 gagal ($label ${task.taskId}): $errTxt — retry otomatis...")
+                executeWithOptionalDelegation(task, downloadedInputFile?.absolutePath)
+            }
             val answerPreview = finalResult.text.replace("\n", " ").take(100)
             ActivityLogger.log("Jawaban dibaca (${task.taskId}): '$answerPreview'")
 
@@ -257,9 +293,26 @@ class CourierForegroundService : Service() {
             } else {
                 ActivityLogger.log("Gagal kirim RESULT ${task.taskId}: Bot Token kosong.")
             }
+        } catch (expired: AccountLoginExpiredException) {
+            val errMsg = expired.message ?: "${expired.accountName} logout/expired"
+            ActivityLogger.log("Akun logout/expired: $errMsg")
+            sendTelegramAlert("⚠️ ${expired.accountName} logout/expired, perlu login ulang.")
+            try {
+                val token = config.botToken
+                if (token.isNotBlank()) {
+                    telegramClient.sendMessage(
+                        token = token,
+                        chatId = task.chatId,
+                        replyToMessageId = task.messageId,
+                        text = TaskParser.formatResult(task.taskId, "[ERROR] $errMsg")
+                    )
+                }
+            } catch (_: Throwable) {
+            }
         } catch (t: Throwable) {
             val errMsg = t.message ?: t.javaClass.simpleName
-            ActivityLogger.log("Gagal $label ${task.taskId}: $errMsg")
+            ActivityLogger.log("Gagal $label ${task.taskId} setelah retry: $errMsg")
+            sendTelegramAlert("❌ Tugas ${task.taskId} (${task.accountId}) gagal setelah retry: $errMsg")
             try {
                 val token = config.botToken
                 if (token.isNotBlank()) {
@@ -322,6 +375,23 @@ class CourierForegroundService : Service() {
             }
 
             null -> primaryResult
+        }
+    }
+
+    private fun sendTelegramAlert(message: String) {
+        val token = config.botToken
+        val chatId = config.groupChatId
+        if (token.isBlank() || chatId.isBlank()) return
+        try {
+            telegramClient.sendMessage(
+                token = token,
+                chatId = chatId,
+                replyToMessageId = 0L,
+                text = message
+            )
+            ActivityLogger.log("Notifikasi Telegram terkirim: ${message.take(60)}")
+        } catch (t: Throwable) {
+            ActivityLogger.log("Gagal kirim notifikasi Telegram: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
@@ -404,6 +474,7 @@ class CourierForegroundService : Service() {
 
     companion object {
         const val ACTION_START = "com.museworkercourier.ACTION_START"
+        const val ACTION_BOOT_START = "com.museworkercourier.ACTION_BOOT_START"
         const val ACTION_STOP = "com.museworkercourier.ACTION_STOP"
 
         private const val NOTIFICATION_ID = 1001
@@ -415,6 +486,13 @@ class CourierForegroundService : Service() {
         fun startService(context: Context) {
             val intent = Intent(context, CourierForegroundService::class.java).apply {
                 action = ACTION_START
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun startServiceFromBoot(context: Context) {
+            val intent = Intent(context, CourierForegroundService::class.java).apply {
+                action = ACTION_BOOT_START
             }
             context.startForegroundService(intent)
         }

@@ -1,9 +1,16 @@
 package com.museworkercourier.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,6 +41,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val loginActivityLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val slot = result.data?.getIntExtra(LoginWebViewActivity.EXTRA_ACCOUNT_SLOT, -1) ?: -1
+            if (slot in 1..AppConfig.MAX_ACCOUNTS) {
+                if (config.setAccountLoginStatus(slot, AppConfig.STATUS_LOGIN)) {
+                    ActivityLogger.log("Status login slot $slot diperbarui -> Login")
+                }
+                renderAccountsList()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -48,6 +69,7 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         observeState()
         requestNotificationPermissionIfNeeded()
+        requestBatteryOptimizationExemptionIfNeeded()
     }
 
     private fun loadConfigToUi() {
@@ -68,10 +90,24 @@ class MainActivity : AppCompatActivity() {
                 false
             )
             rowBinding.tvAccountName.text = "${account.name} (slot ${account.slot})"
+            when (config.getAccountLoginStatus(account.slot)) {
+                AppConfig.STATUS_LOGIN -> {
+                    rowBinding.tvAccountStatus.text = "Status: Login"
+                    rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#2E7D32"))
+                }
+                AppConfig.STATUS_EXPIRED -> {
+                    rowBinding.tvAccountStatus.text = "Status: Logout/Expired"
+                    rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#C62828"))
+                }
+                else -> {
+                    rowBinding.tvAccountStatus.text = "Status: Belum dicek"
+                    rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#757575"))
+                }
+            }
 
             rowBinding.btnAccountLogin.setOnClickListener {
                 ActivityLogger.log("Membuka login WebView untuk akun '${account.name}' (slot ${account.slot})")
-                startActivity(LoginWebViewActivity.createIntent(this, account))
+                loginActivityLauncher.launch(LoginWebViewActivity.createIntent(this, account))
             }
 
             rowBinding.btnAccountRename.setOnClickListener {
@@ -197,6 +233,12 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 launch {
+                    ActivityLogger.accountStatusTick.collect {
+                        renderAccountsList()
+                    }
+                }
+
+                launch {
                     ActivityLogger.logs.collect { lines ->
                         binding.tvLogs.text = if (lines.isEmpty()) {
                             "Belum ada aktivitas."
@@ -218,6 +260,24 @@ class MainActivity : AppCompatActivity() {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
         } catch (_: Throwable) {
             "?"
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationExemptionIfNeeded() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            ActivityLogger.log("Izin abaikan optimasi baterai sudah aktif (Tanpa batasan).")
+        } else {
+            ActivityLogger.log("Meminta izin abaikan optimasi baterai (Tanpa batasan)...")
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            } catch (_: Throwable) {
+                ActivityLogger.log("Gagal membuka dialog optimasi baterai; atur manual ke Tanpa batasan.")
+            }
         }
     }
 

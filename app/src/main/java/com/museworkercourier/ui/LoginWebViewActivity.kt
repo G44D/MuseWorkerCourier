@@ -36,6 +36,10 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
         binding.tvLoginTitle.text = "Login Muse: $displayName"
         binding.btnDoneLogin.setOnClickListener {
             CookieManager.getInstance().flush()
+            setResult(
+                RESULT_OK,
+                Intent().putExtra(EXTRA_ACCOUNT_SLOT, intent?.getIntExtra(EXTRA_ACCOUNT_SLOT, -1) ?: -1)
+            )
             finish()
         }
 
@@ -81,6 +85,7 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
 
     companion object {
         const val EXTRA_ACCOUNT_NAME = "extra_account_name"
+        const val EXTRA_ACCOUNT_SLOT = "extra_account_slot"
 
         fun createIntent(context: Context, account: MuseAccount): Intent {
             val cls = when (account.slot) {
@@ -98,6 +103,7 @@ abstract class LoginWebViewActivity(private val accountSuffix: String) : AppComp
             }
             return Intent(context, cls).apply {
                 putExtra(EXTRA_ACCOUNT_NAME, account.name)
+                putExtra(EXTRA_ACCOUNT_SLOT, account.slot)
             }
         }
     }

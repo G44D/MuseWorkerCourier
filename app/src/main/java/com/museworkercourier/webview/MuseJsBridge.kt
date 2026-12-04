@@ -17,6 +17,24 @@ object MuseJsBridge {
         })();
     """
 
+    const val CHECK_LOGIN_EXPIRED_JS = """
+        (function() {
+            var url = (location.href || '').toLowerCase();
+            if (url.indexOf('/login') !== -1 || url.indexOf('/auth') !== -1 || url.indexOf('signin') !== -1) {
+                return true;
+            }
+            if (document.querySelector('input[type="password"]')) return true;
+            var hasTextarea = !!document.querySelector('textarea');
+            if (!hasTextarea) {
+                var bodyTxt = (document.body ? document.body.innerText : '') || '';
+                if (/(sign\s*in|log\s*in|masuk\s*ke\s*akun|continue\s*with\s*google)/i.test(bodyTxt)) {
+                    return true;
+                }
+            }
+            return false;
+        })();
+    """
+
     fun buildSetPromptJs(prompt: String): String {
         val quoted = JSONObject.quote(prompt)
         return """

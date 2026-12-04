@@ -163,8 +163,21 @@ class AppConfig(context: Context) {
         }
         val removed = current.removeAt(idx)
         saveAccounts(current)
+        plainPrefs.edit().remove("$KEY_LOGIN_STATUS_PREFIX$slot").apply()
         wipeAccountWebViewData(removed.suffix)
         return Result.success(removed)
+    }
+
+    fun getAccountLoginStatus(slot: Int): String {
+        return plainPrefs.getString("$KEY_LOGIN_STATUS_PREFIX$slot", STATUS_UNKNOWN) ?: STATUS_UNKNOWN
+    }
+
+    fun setAccountLoginStatus(slot: Int, status: String): Boolean {
+        val prev = getAccountLoginStatus(slot)
+        if (prev == status) return false
+        plainPrefs.edit().putString("$KEY_LOGIN_STATUS_PREFIX$slot", status).apply()
+        ActivityLogger.notifyAccountStatusChanged()
+        return true
     }
 
     fun findAccountByName(accountId: String): MuseAccount? {
@@ -184,6 +197,10 @@ class AppConfig(context: Context) {
     companion object {
         const val MAX_ACCOUNTS = 10
         const val DEFAULT_GROUP_CHAT_ID = "-5597488706"
+        const val STATUS_LOGIN = "LOGIN"
+        const val STATUS_EXPIRED = "EXPIRED"
+        const val STATUS_UNKNOWN = "UNKNOWN"
+
         private const val PLAIN_PREFS_NAME = "muse_worker_plain_prefs"
         private const val ENCRYPTED_PREFS_NAME = "muse_worker_secure_prefs"
         private const val KEY_BOT_TOKEN = "worker_bot_token"
@@ -191,5 +208,6 @@ class AppConfig(context: Context) {
         private const val KEY_LAST_UPDATE_ID = "last_update_id"
         private const val KEY_WORKER_ENABLED = "worker_enabled"
         private const val KEY_ACCOUNTS_JSON = "muse_accounts_json"
+        private const val KEY_LOGIN_STATUS_PREFIX = "account_login_status_"
     }
 }

@@ -200,6 +200,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         putString(KEY_REQUEST_ID, requestId)
                         putBoolean(KEY_SUCCESS, execResult.success)
                         putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
+                        putBoolean(KEY_IS_LOGGED_IN, execResult.isLoggedIn)
                         execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
                     }
                 }
@@ -214,7 +215,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     private data class ExecResult(
         val success: Boolean,
         val textOrError: String,
-        val outputFilePath: String? = null
+        val outputFilePath: String? = null,
+        val isLoggedIn: Boolean = true
     )
 
     private suspend fun executePromptOnMuse(
@@ -237,6 +239,15 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     pollIntervalMs = 500L
                 )
                 if (!ready) {
+                    val isExpired = evaluateJsRaw(MuseJsBridge.CHECK_LOGIN_EXPIRED_JS).equals("true", ignoreCase = true)
+                    if (isExpired) {
+                        sendLog("Sesi login habis/logout terdeteksi pada $accountId")
+                        return@withContext ExecResult(
+                            success = false,
+                            textOrError = "$accountId logout/expired, perlu login ulang.",
+                            isLoggedIn = false
+                        )
+                    }
                     return@withContext ExecResult(
                         false,
                         "Timeout 25 detik menunggu muse.ai siap ($accountId). Pastikan akun sudah login."
@@ -1034,6 +1045,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val KEY_RESULT_OR_ERROR = "result_or_error"
         const val KEY_OUTPUT_FILE_PATH = "output_file_path"
         const val KEY_LOG_MESSAGE = "log_message"
+        const val KEY_IS_LOGGED_IN = "is_logged_in"
 
         private val VIDEO_PROMPT_REGEX = Regex(
             """\b(video|animasi|animation|clip|movie|footage|mp4|webm|render\s+video|generate\s+(a\s+)?video|buat(kan)?\s+video)\b""",

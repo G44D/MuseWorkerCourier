@@ -22,6 +22,11 @@ data class WebViewResult(
     val outputFilePath: String? = null
 )
 
+class AccountLoginExpiredException(
+    val accountName: String,
+    message: String
+) : RuntimeException(message)
+
 class WebViewTaskRunner(private val context: Context) {
 
     suspend fun runPrompt(
@@ -29,7 +34,8 @@ class WebViewTaskRunner(private val context: Context) {
         prompt: String,
         inputFilePath: String? = null
     ): Result<WebViewResult> {
-        val account = AppConfig(context).findAccountByName(accountId)
+        val appConfig = AppConfig(context)
+        val account = appConfig.findAccountByName(accountId)
             ?: return Result.failure(IllegalArgumentException("Akun '$accountId' tidak ditemukan di daftar akun."))
 
         val serviceClass = when (account.slot) {
@@ -48,7 +54,7 @@ class WebViewTaskRunner(private val context: Context) {
 
         return try {
             withTimeout(RUNNER_TIMEOUT_MS) {
-                executeBoundCall(serviceClass, prompt, inputFilePath)
+                executeBoundCall(appConfig, account.slot, account.name, serviceClass, prompt, inputFilePath)
             }
         } catch (t: Throwable) {
             Result.failure(t)
@@ -56,6 +62,9 @@ class WebViewTaskRunner(private val context: Context) {
     }
 
     private suspend fun executeBoundCall(
+        appConfig: AppConfig,
+        slot: Int,
+        accountName: String,
         serviceClass: Class<*>,
         prompt: String,
         inputFilePath: String?
@@ -95,10 +104,17 @@ class WebViewTaskRunner(private val context: Context) {
                             val ok = msg.data.getBoolean(AccountWebViewService.KEY_SUCCESS, false)
                             val text = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
                             val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
+                            val isLoggedIn = msg.data.getBoolean(AccountWebViewService.KEY_IS_LOGGED_IN, true)
+                            val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
+                            if (appConfig.setAccountLoginStatus(slot, newStatus)) {
+                                ActivityLogger.log("Status login '$accountName' berubah -> $newStatus")
+                            }
                             safeUnbind()
                             if (cont.isActive) {
                                 if (ok) {
                                     cont.resume(Result.success(WebViewResult(text, outPath)))
+                                } else if (!isLoggedIn) {
+                                    cont.resume(Result.failure(AccountLoginExpiredException(accountName, text)))
                                 } else {
                                     cont.resume(Result.failure(RuntimeException(text)))
                                 }

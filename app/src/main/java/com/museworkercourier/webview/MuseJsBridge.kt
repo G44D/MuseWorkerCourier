@@ -138,6 +138,10 @@ object MuseJsBridge {
             for (var m = 0; m < oldImgs.length; m++) {
                 oldImgs[m].setAttribute('data-courier-old', '1');
             }
+            var oldMedia = document.querySelectorAll('video, canvas');
+            for (var v = 0; v < oldMedia.length; v++) {
+                oldMedia[v].setAttribute('data-courier-old', '1');
+            }
             return JSON.stringify({ count: all.length, sigs: sigs });
         })();
     """
@@ -183,6 +187,8 @@ object MuseJsBridge {
                 var hasNew = false;
                 var downloadLinks = [];
                 var inlineImages = [];
+                var inlineVideos = [];
+                var hasCanvas = false;
                 for (var i = bubbles.length - 1; i >= 0; i--) {
                     var el = bubbles[i];
                     if (el.getAttribute('data-courier-old') === '1') continue;
@@ -204,7 +210,7 @@ object MuseJsBridge {
 
                     var searchRoot = el.closest('div[class*="hatch-chat-group"]') || el;
                     var anchors = searchRoot.querySelectorAll('a[href]');
-                    var fileExtRe = /\.(pdf|txt|csv|json|zip|tar|gz|png|jpe?g|webp|gif|svg|xlsx?|docx?|pptx?|py|js|ts|html|md|xml|apk|bin)(\?|#|$)/i;
+                    var fileExtRe = /\.(pdf|txt|csv|json|zip|tar|gz|png|jpe?g|webp|gif|svg|webm|mp4|mov|xlsx?|docx?|pptx?|py|js|ts|html|md|xml|apk|bin)(\?|#|$)/i;
                     for (var a = 0; a < anchors.length; a++) {
                         var anchor = anchors[a];
                         var href = anchor.getAttribute('href') || '';
@@ -253,6 +259,50 @@ object MuseJsBridge {
                             alt: img.getAttribute('alt') || ''
                         });
                     }
+
+                    // Check for direct <video> elements (Path 1) and interactive <canvas>/iframe (Path 2)
+                    var vidList = [];
+                    var vids = searchRoot.querySelectorAll('video');
+                    for (var v = 0; v < vids.length; v++) vidList.push(vids[v]);
+                    if (lastPromptEl) {
+                        var docVids = document.querySelectorAll('video');
+                        for (var dv = 0; dv < docVids.length; dv++) {
+                            if (vidList.indexOf(docVids[dv]) !== -1) continue;
+                            if (lastPromptEl.compareDocumentPosition(docVids[dv]) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                                vidList.push(docVids[dv]);
+                            }
+                        }
+                    }
+                    for (var v2 = 0; v2 < vidList.length; v2++) {
+                        var vid = vidList[v2];
+                        if (vid.getAttribute('data-courier-old') === '1') continue;
+                        var vSrc = vid.currentSrc || vid.src || '';
+                        if (!vSrc) {
+                            var srcEl = vid.querySelector('source[src]');
+                            if (srcEl) vSrc = srcEl.src || srcEl.getAttribute('src') || '';
+                        }
+                        if (vSrc) {
+                            inlineVideos.push({ src: vSrc });
+                        }
+                    }
+
+                    var canvases = searchRoot.querySelectorAll('canvas, iframe');
+                    for (var c = 0; c < canvases.length; c++) {
+                        if (canvases[c].getAttribute('data-courier-old') !== '1') {
+                            hasCanvas = true;
+                            break;
+                        }
+                    }
+                    if (!hasCanvas && lastPromptEl) {
+                        var docCanvases = document.querySelectorAll('canvas, iframe');
+                        for (var dc = 0; dc < docCanvases.length; dc++) {
+                            if (docCanvases[dc].getAttribute('data-courier-old') === '1') continue;
+                            if (lastPromptEl.compareDocumentPosition(docCanvases[dc]) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                                hasCanvas = true;
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
 
@@ -263,6 +313,8 @@ object MuseJsBridge {
                     newText: newText,
                     downloadLinks: downloadLinks,
                     inlineImages: inlineImages,
+                    inlineVideos: inlineVideos,
+                    hasCanvas: hasCanvas,
                     generating: generating
                 });
             })($oldSigsJson, $quotedPromptSnippet);
@@ -448,6 +500,109 @@ object MuseJsBridge {
             })($quotedSrc);
         """.trimIndent()
     }
+
+    const val CLICK_CANVAS_PLAY_JS = """
+        (function() {
+            function getDocs() {
+                var docs = [document];
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try {
+                        if (iframes[i].contentDocument) docs.push(iframes[i].contentDocument);
+                    } catch (e) {}
+                }
+                return docs;
+            }
+            var playRe = /\b(play|replay|putar|ulangi)\b/i;
+            var docs = getDocs();
+            for (var d = docs.length - 1; d >= 0; d--) {
+                var btns = docs[d].querySelectorAll('button, [role="button"]');
+                for (var i = btns.length - 1; i >= 0; i--) {
+                    var b = btns[i];
+                    if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                    var txt = (b.innerText || '').trim();
+                    var aria = (b.getAttribute('aria-label') || '').trim();
+                    if (playRe.test(txt) || playRe.test(aria)) {
+                        b.click();
+                        return 'CLICKED_PLAY:' + (txt || aria);
+                    }
+                }
+            }
+            return 'NO_PLAY_BUTTON';
+        })();
+    """
+
+    const val CHECK_CANVAS_DOWNLOAD_READY_JS = """
+        (function() {
+            function getDocs() {
+                var docs = [document];
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try {
+                        if (iframes[i].contentDocument) docs.push(iframes[i].contentDocument);
+                    } catch (e) {}
+                }
+                return docs;
+            }
+            var dlRe = /(download\s*(video|\.webm)?|unduh\s*video)/i;
+            var busyRe = /(recording|merekam|preparing|loading|wait|menunggu)/i;
+            var docs = getDocs();
+            for (var d = docs.length - 1; d >= 0; d--) {
+                var doc = docs[d];
+                var btns = doc.querySelectorAll('button, a, [role="button"]');
+                for (var i = btns.length - 1; i >= 0; i--) {
+                    var b = btns[i];
+                    var txt = (b.innerText || '').trim();
+                    var aria = (b.getAttribute('aria-label') || '').trim();
+                    if (dlRe.test(txt) || dlRe.test(aria)) {
+                        var isDisabled = !!b.disabled || b.getAttribute('aria-disabled') === 'true' || busyRe.test(txt);
+                        var parentTxt = b.parentElement ? (b.parentElement.innerText || '') : '';
+                        var hasReady = /\bready\b/i.test(parentTxt) || /\bready\b/i.test(txt);
+                        return JSON.stringify({
+                            found: true,
+                            enabled: !isDisabled,
+                            hasReady: hasReady,
+                            label: txt || aria
+                        });
+                    }
+                }
+            }
+            return JSON.stringify({ found: false, enabled: false, hasReady: false, label: '' });
+        })();
+    """
+
+    const val CLICK_CANVAS_DOWNLOAD_JS = """
+        (function() {
+            function getDocs() {
+                var docs = [document];
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try {
+                        if (iframes[i].contentDocument) docs.push(iframes[i].contentDocument);
+                    } catch (e) {}
+                }
+                return docs;
+            }
+            var dlRe = /(download\s*(video|\.webm)?|unduh\s*video)/i;
+            var busyRe = /(recording|merekam|preparing|loading|wait|menunggu)/i;
+            var docs = getDocs();
+            for (var d = docs.length - 1; d >= 0; d--) {
+                var btns = docs[d].querySelectorAll('button, a, [role="button"]');
+                for (var i = btns.length - 1; i >= 0; i--) {
+                    var b = btns[i];
+                    var txt = (b.innerText || '').trim();
+                    var aria = (b.getAttribute('aria-label') || '').trim();
+                    if (dlRe.test(txt) || dlRe.test(aria)) {
+                        var isDisabled = !!b.disabled || b.getAttribute('aria-disabled') === 'true' || busyRe.test(txt);
+                        if (isDisabled) return 'NOT_READY';
+                        b.click();
+                        return 'CLICKED_DOWNLOAD:' + (txt || aria);
+                    }
+                }
+            }
+            return 'NOT_FOUND';
+        })();
+    """
 }
 
 object WebViewConfigurator {

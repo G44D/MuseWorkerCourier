@@ -438,7 +438,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 if (finalState.generating) {
                     return@withContext ExecResult(
                         false,
-                        "Timeout 300 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
+                        "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
                     )
                 }
                 if (!finalState.hasNew || finalState.newText.isBlank()) {
@@ -450,26 +450,57 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
                 sendLog("Jawaban teks dibaca: '${finalState.newText.replace("\n", " ").take(60)}'")
 
-                // Poll up to 30s for inline <img> (or download link) to finish rendering in DOM
-                if (capturedDownload == null && finalState.downloadLinks.isEmpty() && finalState.inlineImages.isEmpty()) {
-                    sendLog("Menunggu gambar inline di jawaban (maks 30 detik)...")
-                    val imgDeadline = System.currentTimeMillis() + IMAGE_WAIT_TIMEOUT_MS
-                    while (System.currentTimeMillis() < imgDeadline) {
+                // Poll up to 30s for inline media (<img>, <video>, <canvas>, or download link) if none present yet
+                if (capturedDownload == null &&
+                    finalState.downloadLinks.isEmpty() &&
+                    finalState.inlineImages.isEmpty() &&
+                    finalState.inlineVideos.isEmpty() &&
+                    !finalState.hasCanvas
+                ) {
+                    sendLog("Menunggu media/gambar/video di jawaban (maks 30 detik)...")
+                    val mediaDeadline = System.currentTimeMillis() + IMAGE_WAIT_TIMEOUT_MS
+                    while (System.currentTimeMillis() < mediaDeadline) {
                         delay(500L)
                         val polled = readNewBubbleState(pollNewJs)
-                        if (capturedDownload != null || polled.downloadLinks.isNotEmpty() || polled.inlineImages.isNotEmpty()) {
+                        if (capturedDownload != null ||
+                            polled.downloadLinks.isNotEmpty() ||
+                            polled.inlineImages.isNotEmpty() ||
+                            polled.inlineVideos.isNotEmpty() ||
+                            polled.hasCanvas
+                        ) {
                             finalState = polled
                             break
                         }
                     }
-                    if (capturedDownload == null && finalState.downloadLinks.isEmpty() && finalState.inlineImages.isEmpty()) {
-                        sendLog("Tidak ada gambar inline dalam 30 detik, lanjut kirim RESULT teks")
+                    if (capturedDownload == null &&
+                        finalState.downloadLinks.isEmpty() &&
+                        finalState.inlineImages.isEmpty() &&
+                        finalState.inlineVideos.isNotEmpty().not() &&
+                        !finalState.hasCanvas
+                    ) {
+                        sendLog("Tidak ada media/gambar/video dalam 30 detik, lanjut kirim RESULT teks")
                     }
                 }
 
-                // Check if Muse returned a file via DownloadListener, download link, or inline <img>
+                // Path 2: Interactive canvas animation (Three.js + Download Video .webm)
+                var extraNote: String? = null
+                if (capturedDownload == null &&
+                    finalState.inlineVideos.isEmpty() &&
+                    finalState.hasCanvas
+                ) {
+                    extraNote = handleCanvasVideoRecording()
+                    // Refresh state in case a download link was also added
+                    finalState = readNewBubbleState(pollNewJs)
+                }
+
+                // Resolve output file (Path 1 direct <video>, Path 2 capturedDownload .webm, inline <img>, or downloadLink)
                 val outputFilePath = resolveOutputFileIfAny(finalState)
-                ExecResult(true, finalState.newText, outputFilePath)
+                val finalText = if (outputFilePath == null && !extraNote.isNullOrBlank()) {
+                    "${finalState.newText}\n\n$extraNote"
+                } else {
+                    finalState.newText
+                }
+                ExecResult(true, finalText, outputFilePath)
             } catch (t: Throwable) {
                 ExecResult(false, "Error WebView ($accountId): ${t.message ?: t.javaClass.simpleName}")
             } finally {
@@ -485,24 +516,99 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         }
     }
 
+    private suspend fun handleCanvasVideoRecording(): String? {
+        sendLog("Video terdeteksi (animasi kanvas)")
+        val playRes = evaluateJsString(MuseJsBridge.CLICK_CANVAS_PLAY_JS)
+        if (playRes.startsWith("CLICKED_PLAY")) {
+            sendLog("Tombol Play/Replay ditekan ($playRes)")
+        } else {
+            sendLog("Animasi auto-play (tanpa tombol Play), lanjut menunggu rekaman...")
+        }
+
+        sendLog("Menunggu rekaman selesai & tombol Download aktif (maks 180 detik)...")
+        val deadline = System.currentTimeMillis() + VIDEO_WAIT_TIMEOUT_MS
+        var downloadReady = false
+        var lastFound = false
+        while (System.currentTimeMillis() < deadline) {
+            val statusRaw = evaluateJsString(MuseJsBridge.CHECK_CANVAS_DOWNLOAD_READY_JS)
+            val statusObj = try {
+                JSONObject(statusRaw)
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+            val found = statusObj.optBoolean("found", false)
+            val enabled = statusObj.optBoolean("enabled", false)
+            val hasReady = statusObj.optBoolean("hasReady", false)
+            val label = statusObj.optString("label", "")
+            if (found) lastFound = true
+
+            if (found && enabled) {
+                sendLog("Tombol Download aktif (label='$label', ready=$hasReady)")
+                downloadReady = true
+                break
+            }
+            delay(500L)
+        }
+
+        if (!downloadReady) {
+            val reason = if (lastFound) {
+                "[Info: Animasi kanvas terdeteksi, namun rekaman/tombol Download Video belum aktif dalam 180 detik.]"
+            } else {
+                "[Info: Animasi kanvas terdeteksi, namun tidak ada video maupun tombol Download Video dalam 180 detik.]"
+            }
+            sendLog("Timeout 180 detik menunggu rekaman kanvas: $reason")
+            return reason
+        }
+
+        capturedDownload = null
+        val clickDlRes = evaluateJsString(MuseJsBridge.CLICK_CANVAS_DOWNLOAD_JS)
+        sendLog("Mengklik Download Video: $clickDlRes")
+
+        // Wait up to 15s for WebView DownloadListener to capture the .webm file
+        val dlDeadline = System.currentTimeMillis() + 15_000L
+        while (capturedDownload == null && System.currentTimeMillis() < dlDeadline) {
+            delay(250L)
+        }
+
+        if (capturedDownload == null) {
+            sendLog("DownloadListener belum menangkap file setelah klik Download Video")
+        }
+        return null
+    }
+
     private suspend fun resolveOutputFileIfAny(finalState: NewBubbleState): String? {
         val dl = capturedDownload
         val link = finalState.downloadLinks.firstOrNull()
+        val inlineVid = finalState.inlineVideos.firstOrNull()
         val inlineImg = finalState.inlineImages.firstOrNull()
 
-        if (inlineImg != null) {
+        if (dl != null) {
+            sendLog("File unduhan tertangkap DownloadListener: ${dl.url.take(60)}")
+        } else if (inlineVid != null) {
+            sendLog("Video terdeteksi (lampiran langsung): src=${inlineVid.take(60)}")
+        } else if (inlineImg != null) {
             sendLog(
                 "Gambar inline ditemukan (${finalState.inlineImages.size}): ${inlineImg.width}x${inlineImg.height}, src=${inlineImg.src.take(60)}"
             )
-        } else if (dl != null || link != null) {
-            sendLog("File unduhan ditemukan: ${(dl?.url ?: link?.url).orEmpty().take(60)}")
+        } else if (link != null) {
+            sendLog("File unduhan ditemukan: ${link.url.take(60)}")
         } else {
             return null
         }
 
-        val targetUrl = dl?.url ?: link?.url ?: inlineImg?.src ?: return null
+        val targetUrl = dl?.url ?: inlineVid ?: link?.url ?: inlineImg?.src ?: return null
         val suggestedName = when {
-            dl != null -> URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
+            dl != null -> {
+                val guessed = URLUtil.guessFileName(dl.url, dl.contentDisposition, dl.mimeType)
+                if (dl.mimeType.contains("webm", ignoreCase = true) && !guessed.endsWith(".webm", ignoreCase = true)) {
+                    "${guessed.substringBeforeLast('.')}.webm"
+                } else if (guessed == "downloadfile.bin" || guessed.isBlank()) {
+                    "muse_video_${System.currentTimeMillis()}.webm"
+                } else {
+                    guessed
+                }
+            }
+            inlineVid != null -> "muse_video_${System.currentTimeMillis()}.webm"
             link != null && link.name.isNotBlank() -> link.name
             inlineImg != null -> "muse_image_${System.currentTimeMillis()}.png"
             else -> "muse_output"
@@ -636,12 +742,16 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val newText: String,
         val downloadLinks: List<DownloadLink>,
         val inlineImages: List<InlineImage>,
+        val inlineVideos: List<String>,
+        val hasCanvas: Boolean,
         val generating: Boolean
     )
 
     private suspend fun readNewBubbleState(pollNewJs: String): NewBubbleState {
         val jsonStr = evaluateJsString(pollNewJs)
-        if (jsonStr.isBlank()) return NewBubbleState(0, false, false, "", emptyList(), emptyList(), false)
+        if (jsonStr.isBlank()) {
+            return NewBubbleState(0, false, false, "", emptyList(), emptyList(), emptyList(), false, false)
+        }
         return try {
             val obj = JSONObject(jsonStr)
             val linksArr = obj.optJSONArray("downloadLinks")
@@ -673,6 +783,15 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     }
                 }
             }
+            val vidsArr = obj.optJSONArray("inlineVideos")
+            val vids = mutableListOf<String>()
+            if (vidsArr != null) {
+                for (i in 0 until vidsArr.length()) {
+                    val item = vidsArr.optJSONObject(i) ?: continue
+                    val s = item.optString("src", "")
+                    if (s.isNotBlank()) vids.add(s)
+                }
+            }
             NewBubbleState(
                 totalCount = obj.optInt("totalCount", 0),
                 hasNew = obj.optBoolean("hasNew", false),
@@ -680,10 +799,12 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 newText = obj.optString("newText", ""),
                 downloadLinks = links,
                 inlineImages = imgs,
+                inlineVideos = vids,
+                hasCanvas = obj.optBoolean("hasCanvas", false),
                 generating = obj.optBoolean("generating", false)
             )
         } catch (_: Throwable) {
-            NewBubbleState(0, false, false, "", emptyList(), emptyList(), false)
+            NewBubbleState(0, false, false, "", emptyList(), emptyList(), emptyList(), false, false)
         }
     }
 
@@ -740,8 +861,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         private const val SEND_BUTTON_TIMEOUT_MS = 6_000L
         private const val PROMPT_VERIFY_TIMEOUT_MS = 8_000L
         private const val RESPONSE_START_TIMEOUT_MS = 90_000L
-        private const val GENERATION_TIMEOUT_MS = 300_000L
+        private const val GENERATION_TIMEOUT_MS = 120_000L
         private const val IMAGE_WAIT_TIMEOUT_MS = 30_000L
+        private const val VIDEO_WAIT_TIMEOUT_MS = 180_000L
     }
 }
 

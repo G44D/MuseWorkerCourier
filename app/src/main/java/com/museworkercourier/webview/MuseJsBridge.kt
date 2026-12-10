@@ -60,18 +60,104 @@ object MuseJsBridge {
         })();
     """
 
-    const val EXTRACT_TOKEN_USAGE_JS = """
-        (function() {
-            try {
-                var bodyTxt = (document.body ? (document.body.innerText || '') : '');
-                var m1 = bodyTxt.match(/Used\s+\d+(?:\.\d+)?%(?:\s*[·•|\/,-]\s*\+?Extra[^\n\r]{0,20})?/i);
-                if (m1 && m1[0]) return m1[0].replace(/\s+/g, ' ').trim().slice(0, 40);
-                var m2 = bodyTxt.match(/\d+(?:\.\d+)?%\s*(?:used|terpakai)/i);
-                if (m2 && m2[0]) return m2[0].replace(/\s+/g, ' ').trim().slice(0, 40);
-            } catch (e) {}
-            return '';
-        })();
-    """
+    fun buildFetchSubscriptionActionToWindowJs(varName: String): String {
+        return """
+            (function() {
+                window['$varName'] = null;
+                function formatReset(raw) {
+                    if (!raw) return '';
+                    try {
+                        var d = new Date(raw);
+                        if (isNaN(d.getTime())) return String(raw).slice(0, 16);
+                        var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+                        return d.getDate() + ' ' + months[d.getMonth()];
+                    } catch (e) {
+                        return '';
+                    }
+                }
+                function parseFlightResponse(txt) {
+                    if (!txt) return '';
+                    var labelMatch = txt.match(/"(?:usage_row_label|usageRowLabel)"\s*:\s*"([^"]+)"/);
+                    var pctMatch = txt.match(/"(?:percent_used|percentUsed)"\s*:\s*([0-9]+(?:\.[0-9]+)?)/);
+                    var resetMatch = txt.match(/"(?:resets_at|resetsAt)"\s*:\s*"([^"]+)"/);
+                    var quotaMatch = txt.match(/"(?:quota_status|quotaStatus)"\s*:\s*"([^"]+)"/);
+
+                    var mainLabel = labelMatch ? labelMatch[1].trim() : '';
+                    if (!mainLabel && pctMatch) {
+                        mainLabel = 'Used ' + pctMatch[1] + '%';
+                    }
+                    if (!mainLabel && quotaMatch) {
+                        mainLabel = quotaMatch[1].trim();
+                    }
+                    if (!mainLabel) return '';
+
+                    var resetStr = resetMatch ? formatReset(resetMatch[1]) : '';
+                    return resetStr ? (mainLabel + ' (Reset: ' + resetStr + ')') : mainLabel;
+                }
+                function findActionId() {
+                    if (window.__courierSubActionId) return Promise.resolve(window.__courierSubActionId);
+                    var urls = [];
+                    var scripts = document.querySelectorAll('script[src]');
+                    for (var i = 0; i < scripts.length; i++) {
+                        var s = scripts[i].src || '';
+                        if (s.indexOf('/_next/static/') !== -1 && urls.indexOf(s) === -1) urls.push(s);
+                    }
+                    try {
+                        var entries = performance.getEntriesByType('resource') || [];
+                        for (var j = 0; j < entries.length; j++) {
+                            var n = entries[j].name || '';
+                            if (n.indexOf('/_next/static/') !== -1 && n.indexOf('.js') !== -1 && urls.indexOf(n) === -1) {
+                                urls.push(n);
+                            }
+                        }
+                    } catch (e) {}
+
+                    var idx = 0;
+                    function nextChunk() {
+                        if (idx >= urls.length) return Promise.resolve('');
+                        var u = urls[idx++];
+                        return fetch(u).then(function(r) { return r.text(); }).then(function(code) {
+                            var pos = code.indexOf('fetchSubscriptionAction');
+                            if (pos !== -1) {
+                                var slice = code.slice(Math.max(0, pos - 260), Math.min(code.length, pos + 260));
+                                var m = slice.match(/["']([0-9a-f]{32,64})["']/i);
+                                if (m && m[1]) {
+                                    window.__courierSubActionId = m[1];
+                                    return m[1];
+                                }
+                            }
+                            return nextChunk();
+                        }).catch(function() { return nextChunk(); });
+                    }
+                    return nextChunk();
+                }
+
+                findActionId().then(function(actionId) {
+                    if (!actionId) {
+                        window['$varName'] = 'NONE:no_action_id';
+                        return;
+                    }
+                    return fetch(location.origin + location.pathname, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: {
+                            'Accept': 'text/x-component',
+                            'Content-Type': 'text/plain;charset=UTF-8',
+                            'Next-Action': actionId
+                        },
+                        body: JSON.stringify([{ includeAgreement: true }])
+                    }).then(function(resp) {
+                        return resp.text();
+                    }).then(function(txt) {
+                        var parsed = parseFlightResponse(txt);
+                        window['$varName'] = parsed ? ('OK:' + parsed) : 'NONE:empty_parse';
+                    });
+                }).catch(function(err) {
+                    window['$varName'] = 'NONE:' + (err && err.message ? err.message : 'err');
+                });
+            })();
+        """.trimIndent()
+    }
 
     fun buildSetPromptJs(prompt: String): String {
         val quoted = JSONObject.quote(prompt)

@@ -186,7 +186,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     serviceScope.launch {
                         activeReplyTo = replyTo
                         activeRequestId = requestId
-                        val (loggedIn, reason) = checkLoginStateOnMuse()
+                        val (loggedIn, reason, tokenUsage) = checkLoginStateOnMuse()
                         activeReplyTo = null
                         activeRequestId = ""
                         val replyMsg = Message.obtain(null, MSG_CHECK_LOGIN_RESULT).apply {
@@ -194,6 +194,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                                 putString(KEY_REQUEST_ID, requestId)
                                 putBoolean(KEY_IS_LOGGED_IN, loggedIn)
                                 putString(KEY_RESULT_OR_ERROR, reason)
+                                tokenUsage?.let { putString(KEY_TOKEN_USAGE, it) }
                             }
                         }
                         try {
@@ -237,7 +238,28 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         }
     }
 
-    private suspend fun checkLoginStateOnMuse(): Pair<Boolean, String> {
+    private suspend fun fetchTokenUsageViaServerAction(): String? {
+        return try {
+            val varName = "__courierSubUsage_${System.currentTimeMillis()}"
+            evaluateJsRaw(MuseJsBridge.buildFetchSubscriptionActionToWindowJs(varName))
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline) {
+                val res = evaluateJsString("window['$varName'] || ''")
+                if (res.startsWith("OK:")) {
+                    return res.removePrefix("OK:").trim().ifBlank { null }
+                }
+                if (res.startsWith("NONE:")) {
+                    return null
+                }
+                delay(250L)
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun checkLoginStateOnMuse(): Triple<Boolean, String, String?> {
         return withContext(Dispatchers.Main.immediate) {
             try {
                 webView.onResume()
@@ -258,17 +280,18 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         val reason = obj.optString("reason", "")
                         if (reason.isNotBlank()) lastReason = reason
                         if (status == "LOGIN") {
-                            return@withContext true to lastReason
+                            val usage = fetchTokenUsageViaServerAction()
+                            return@withContext Triple(true, lastReason, usage)
                         }
                         if (status == "EXPIRED") {
-                            return@withContext false to lastReason
+                            return@withContext Triple(false, lastReason, null)
                         }
                     }
                     delay(500L)
                 }
-                false to "timeout cek login ($lastReason)"
+                Triple(false, "timeout cek login ($lastReason)", null)
             } catch (t: Throwable) {
-                false to "error cek login (${t.message ?: t.javaClass.simpleName})"
+                Triple(false, "error cek login (${t.message ?: t.javaClass.simpleName})", null)
             } finally {
                 try {
                     webView.stopLoading()
@@ -649,11 +672,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 } else {
                     answerText
                 }
-                val tokenUsage = try {
-                    evaluateJsString(MuseJsBridge.EXTRACT_TOKEN_USAGE_JS).trim()
-                } catch (_: Throwable) {
-                    ""
-                }
+                val tokenUsage = fetchTokenUsageViaServerAction().orEmpty()
                 if (tokenUsage.isNotBlank()) {
                     sendLog("Pemakaian token ($accountId): $tokenUsage")
                 } else {

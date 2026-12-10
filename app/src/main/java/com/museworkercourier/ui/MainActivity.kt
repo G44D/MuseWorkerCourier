@@ -30,6 +30,7 @@ import com.museworkercourier.databinding.ItemAccountBinding
 import com.museworkercourier.webview.WebViewTaskRunner
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -91,7 +92,8 @@ class MainActivity : AppCompatActivity() {
                 ActivityLogger.log("Memeriksa status login '${acc.name}' (slot ${acc.slot})...")
                 val (loggedIn, reason) = runner.checkLoginStatus(acc.slot, acc.name)
                 val label = if (loggedIn) "Login" else "Logout/Expired"
-                ActivityLogger.log("Status '${acc.name}' (slot ${acc.slot}): $label ($reason)")
+                val usage = config.getAccountTokenUsage(acc.slot)
+                ActivityLogger.log("Status '${acc.name}' (slot ${acc.slot}): $label ($reason) | Token: $usage")
                 renderAccountsList()
             }
         }
@@ -244,7 +246,12 @@ class MainActivity : AppCompatActivity() {
     private fun runTestAllAccounts() {
         val allAccounts = config.getAccounts()
         val loginAccounts = allAccounts.filter { config.getAccountLoginStatus(it.slot) == AppConfig.STATUS_LOGIN }
-        val skippedAccounts = allAccounts.filter { config.getAccountLoginStatus(it.slot) != AppConfig.STATUS_LOGIN }
+        val skippedExpired = allAccounts.filter { config.getAccountLoginStatus(it.slot) != AppConfig.STATUS_LOGIN }
+
+        val mainAccount = loginAccounts.firstOrNull {
+            it.name.equals("akun_1", ignoreCase = true) || it.slot == 1
+        }
+        val testAccounts = loginAccounts.filter { it != mainAccount }
 
         if (loginAccounts.isEmpty()) {
             Toast.makeText(this, "Tidak ada akun berstatus Login untuk dites.", Toast.LENGTH_SHORT).show()
@@ -254,15 +261,30 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnTestAllAccounts.isEnabled = false
         binding.btnTestAllAccounts.text = "Mengetes..."
-        ActivityLogger.log("Tes Semua Akun dimulai (${loginAccounts.size} akun Login, ${skippedAccounts.size} dilewati)...")
+        ActivityLogger.log("Tes Semua Akun dimulai (${testAccounts.size} akun dites bergiliran, akun_1 dilewati).")
 
         lifecycleScope.launch {
             val runner = WebViewTaskRunner(applicationContext)
             val testPrompt = "Balas singkat dengan satu kata: OK"
             val tsFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
-            val results = loginAccounts.map { acc ->
+            val mainSummary = if (mainAccount != null) {
+                ActivityLogger.log("${mainAccount.name} dilewati (akun utama), memperbarui persen token...")
+                runner.checkLoginStatus(mainAccount.slot, mainAccount.name)
+                val mainUsage = config.getAccountTokenUsage(mainAccount.slot)
+                ActivityLogger.log("Token ${mainAccount.name}: $mainUsage")
+                "⏭ ${mainAccount.name}: Dilewati (akun utama)\n   Token: $mainUsage"
+            } else {
+                null
+            }
+
+            val results = testAccounts.mapIndexed { index, acc ->
                 async {
+                    val delaySec = index + 1
+                    ActivityLogger.log("Menunggu jeda $delaySec detik sebelum tes ${acc.name}...")
+                    delay(delaySec * 1000L)
+                    ActivityLogger.log("Memulai tes ${acc.name}...")
+
                     val startMs = System.currentTimeMillis()
                     val res = runner.runPrompt(acc.name, testPrompt)
                     val durMs = System.currentTimeMillis() - startMs
@@ -307,19 +329,25 @@ class MainActivity : AppCompatActivity() {
                 }
             }.awaitAll()
 
-            ActivityLogger.log("Riwayat tugas tersimpan untuk ${loginAccounts.size} akun tes.")
+            if (testAccounts.isNotEmpty()) {
+                ActivityLogger.log("Riwayat tugas tersimpan untuk ${testAccounts.size} akun tes.")
+            }
             renderAccountsList()
             binding.btnTestAllAccounts.isEnabled = true
             binding.btnTestAllAccounts.text = "Tes Semua Akun"
 
             val summaryText = buildString {
+                if (mainSummary != null) {
+                    appendLine(mainSummary)
+                    appendLine()
+                }
                 results.forEach {
                     appendLine(it)
                     appendLine()
                 }
-                if (skippedAccounts.isNotEmpty()) {
-                    appendLine("Dilewati (belum Login):")
-                    skippedAccounts.forEach { appendLine("⏭ ${it.name}") }
+                if (skippedExpired.isNotEmpty()) {
+                    appendLine("Dilewati (Logout/Belum dicek):")
+                    skippedExpired.forEach { appendLine("⏭ ${it.name}") }
                 }
             }.trim()
 

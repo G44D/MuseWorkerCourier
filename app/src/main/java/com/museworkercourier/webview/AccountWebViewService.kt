@@ -221,6 +221,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                                 putBoolean(KEY_SUCCESS, execResult.success)
                                 putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
                                 putBoolean(KEY_IS_LOGGED_IN, execResult.isLoggedIn)
+                                execResult.tokenUsage?.let { putString(KEY_TOKEN_USAGE, it) }
                                 execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
                             }
                         }
@@ -283,7 +284,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val success: Boolean,
         val textOrError: String,
         val outputFilePath: String? = null,
-        val isLoggedIn: Boolean = true
+        val isLoggedIn: Boolean = true,
+        val tokenUsage: String? = null
     )
 
     private suspend fun executePromptOnMuse(
@@ -647,7 +649,23 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 } else {
                     answerText
                 }
-                ExecResult(true, finalText, outputFilePath)
+                val tokenUsage = try {
+                    evaluateJsString(MuseJsBridge.EXTRACT_TOKEN_USAGE_JS).trim()
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (tokenUsage.isNotBlank()) {
+                    sendLog("Pemakaian token ($accountId): $tokenUsage")
+                } else {
+                    sendLog("Pemakaian token ($accountId): tidak tersedia")
+                }
+                ExecResult(
+                    success = true,
+                    textOrError = finalText,
+                    outputFilePath = outputFilePath,
+                    isLoggedIn = true,
+                    tokenUsage = tokenUsage.ifBlank { null }
+                )
             } catch (t: Throwable) {
                 ExecResult(false, "Error WebView ($accountId): ${t.message ?: t.javaClass.simpleName}")
             } finally {
@@ -1115,6 +1133,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val KEY_OUTPUT_FILE_PATH = "output_file_path"
         const val KEY_LOG_MESSAGE = "log_message"
         const val KEY_IS_LOGGED_IN = "is_logged_in"
+        const val KEY_TOKEN_USAGE = "token_usage"
 
         private val VIDEO_PROMPT_REGEX = Regex(
             """\b(video|animasi|animation|clip|movie|footage|mp4|webm|render\s+video|generate\s+(a\s+)?video|buat(kan)?\s+video)\b""",

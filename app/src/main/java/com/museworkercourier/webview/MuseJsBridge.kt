@@ -60,6 +60,19 @@ object MuseJsBridge {
         })();
     """
 
+    const val EXTRACT_TOKEN_USAGE_JS = """
+        (function() {
+            try {
+                var bodyTxt = (document.body ? (document.body.innerText || '') : '');
+                var m1 = bodyTxt.match(/Used\s+\d+(?:\.\d+)?%(?:\s*[·•|\/,-]\s*\+?Extra[^\n\r]{0,20})?/i);
+                if (m1 && m1[0]) return m1[0].replace(/\s+/g, ' ').trim().slice(0, 40);
+                var m2 = bodyTxt.match(/\d+(?:\.\d+)?%\s*(?:used|terpakai)/i);
+                if (m2 && m2[0]) return m2[0].replace(/\s+/g, ' ').trim().slice(0, 40);
+            } catch (e) {}
+            return '';
+        })();
+    """
+
     fun buildSetPromptJs(prompt: String): String {
         val quoted = JSONObject.quote(prompt)
         return """

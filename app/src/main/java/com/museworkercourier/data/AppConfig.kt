@@ -14,6 +14,16 @@ data class MuseAccount(
     val suffix: String
 )
 
+data class TaskHistoryEntry(
+    val timestamp: String,
+    val taskId: String,
+    val accountName: String,
+    val promptPreview: String,
+    val success: Boolean,
+    val resultSummary: String,
+    val durationMs: Long
+)
+
 class AppConfig(context: Context) {
 
     private val appContext = context.applicationContext
@@ -163,9 +173,74 @@ class AppConfig(context: Context) {
         }
         val removed = current.removeAt(idx)
         saveAccounts(current)
-        plainPrefs.edit().remove("$KEY_LOGIN_STATUS_PREFIX$slot").apply()
+        plainPrefs.edit()
+            .remove("$KEY_LOGIN_STATUS_PREFIX$slot")
+            .remove("$KEY_TOKEN_USAGE_PREFIX$slot")
+            .apply()
         wipeAccountWebViewData(removed.suffix)
         return Result.success(removed)
+    }
+
+    fun getAccountTokenUsage(slot: Int): String {
+        return plainPrefs.getString("$KEY_TOKEN_USAGE_PREFIX$slot", "-") ?: "-"
+    }
+
+    fun setAccountTokenUsage(slot: Int, usage: String) {
+        val cleaned = usage.trim().ifBlank { "tidak tersedia" }
+        plainPrefs.edit().putString("$KEY_TOKEN_USAGE_PREFIX$slot", cleaned).apply()
+        ActivityLogger.notifyAccountStatusChanged()
+    }
+
+    fun getTaskHistory(): List<TaskHistoryEntry> {
+        val raw = plainPrefs.getString(KEY_TASK_HISTORY_JSON, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<TaskHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(
+                    TaskHistoryEntry(
+                        timestamp = obj.optString("ts", ""),
+                        taskId = obj.optString("id", ""),
+                        accountName = obj.optString("acc", ""),
+                        promptPreview = obj.optString("prompt", ""),
+                        success = obj.optBoolean("ok", false),
+                        resultSummary = obj.optString("res", ""),
+                        durationMs = obj.optLong("dur", 0L)
+                    )
+                )
+            }
+            list
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun addTaskHistory(entry: TaskHistoryEntry) {
+        val current = getTaskHistory().toMutableList()
+        current.add(0, entry)
+        if (current.size > MAX_HISTORY_ENTRIES) {
+            current.subList(MAX_HISTORY_ENTRIES, current.size).clear()
+        }
+        val arr = JSONArray()
+        for (item in current) {
+            arr.put(
+                JSONObject().apply {
+                    put("ts", item.timestamp)
+                    put("id", item.taskId)
+                    put("acc", item.accountName)
+                    put("prompt", item.promptPreview)
+                    put("ok", item.success)
+                    put("res", item.resultSummary)
+                    put("dur", item.durationMs)
+                }
+            )
+        }
+        plainPrefs.edit().putString(KEY_TASK_HISTORY_JSON, arr.toString()).apply()
+    }
+
+    fun clearTaskHistory() {
+        plainPrefs.edit().remove(KEY_TASK_HISTORY_JSON).apply()
     }
 
     fun getAccountLoginStatus(slot: Int): String {
@@ -196,6 +271,7 @@ class AppConfig(context: Context) {
 
     companion object {
         const val MAX_ACCOUNTS = 10
+        const val MAX_HISTORY_ENTRIES = 200
         const val DEFAULT_GROUP_CHAT_ID = "-5597488706"
         const val STATUS_LOGIN = "LOGIN"
         const val STATUS_EXPIRED = "EXPIRED"
@@ -209,5 +285,7 @@ class AppConfig(context: Context) {
         private const val KEY_WORKER_ENABLED = "worker_enabled"
         private const val KEY_ACCOUNTS_JSON = "muse_accounts_json"
         private const val KEY_LOGIN_STATUS_PREFIX = "account_login_status_"
+        private const val KEY_TOKEN_USAGE_PREFIX = "account_token_usage_"
+        private const val KEY_TASK_HISTORY_JSON = "task_history_json"
     }
 }

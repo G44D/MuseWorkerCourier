@@ -19,7 +19,8 @@ import kotlin.coroutines.resume
 
 data class WebViewResult(
     val text: String,
-    val outputFilePath: String? = null
+    val outputFilePath: String? = null,
+    val tokenUsage: String? = null
 )
 
 class AccountLoginExpiredException(
@@ -213,14 +214,18 @@ class WebViewTaskRunner(private val context: Context) {
                             val text = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
                             val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
                             val isLoggedIn = msg.data.getBoolean(AccountWebViewService.KEY_IS_LOGGED_IN, true)
+                            val tokenUsage = msg.data.getString(AccountWebViewService.KEY_TOKEN_USAGE)
                             val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
                             if (appConfig.setAccountLoginStatus(slot, newStatus)) {
                                 ActivityLogger.log("Status login '$accountName' berubah -> $newStatus")
                             }
+                            if (ok) {
+                                appConfig.setAccountTokenUsage(slot, tokenUsage ?: "tidak tersedia")
+                            }
                             safeUnbind()
                             if (cont.isActive) {
                                 if (ok) {
-                                    cont.resume(Result.success(WebViewResult(text, outPath)))
+                                    cont.resume(Result.success(WebViewResult(text, outPath, tokenUsage)))
                                 } else if (!isLoggedIn) {
                                     cont.resume(Result.failure(AccountLoginExpiredException(accountName, text)))
                                 } else {

@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import com.museworkercourier.R
 import com.museworkercourier.data.ActivityLogger
 import com.museworkercourier.data.AppConfig
+import com.museworkercourier.data.TaskHistoryEntry
 import com.museworkercourier.telegram.TelegramClient
 import com.museworkercourier.ui.MainActivity
 import com.museworkercourier.webview.AccountLoginExpiredException
@@ -227,6 +228,7 @@ class CourierForegroundService : Service() {
     }
 
     private suspend fun processSingleTask(task: CourierTask) {
+        val taskStartMs = System.currentTimeMillis()
         val runningCount = activeTaskCount.incrementAndGet()
         acquireWakeLockSafely()
         updateNotification("Memproses $runningCount tugas aktif (${task.accountId})...")
@@ -293,10 +295,12 @@ class CourierForegroundService : Service() {
             } else {
                 ActivityLogger.log("Gagal kirim RESULT ${task.taskId}: Bot Token kosong.")
             }
+            recordHistory(task, true, finalResult.text.replace("\n", " ").take(80), System.currentTimeMillis() - taskStartMs)
         } catch (expired: AccountLoginExpiredException) {
             val errMsg = expired.message ?: "${expired.accountName} logout/expired"
             ActivityLogger.log("Akun logout/expired: $errMsg")
             sendTelegramAlert("⚠️ ${expired.accountName} logout/expired, perlu login ulang.")
+            recordHistory(task, false, errMsg, System.currentTimeMillis() - taskStartMs)
             try {
                 val token = config.botToken
                 if (token.isNotBlank()) {
@@ -313,6 +317,7 @@ class CourierForegroundService : Service() {
             val errMsg = t.message ?: t.javaClass.simpleName
             ActivityLogger.log("Gagal $label ${task.taskId} setelah retry: $errMsg")
             sendTelegramAlert("❌ Tugas ${task.taskId} (${task.accountId}) gagal setelah retry: $errMsg")
+            recordHistory(task, false, errMsg, System.currentTimeMillis() - taskStartMs)
             try {
                 val token = config.botToken
                 if (token.isNotBlank()) {
@@ -376,6 +381,28 @@ class CourierForegroundService : Service() {
 
             null -> primaryResult
         }
+    }
+
+    private fun recordHistory(
+        task: CourierTask,
+        success: Boolean,
+        resultSummary: String,
+        durationMs: Long
+    ) {
+        val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+            .format(java.util.Date())
+        config.addTaskHistory(
+            TaskHistoryEntry(
+                timestamp = ts,
+                taskId = task.taskId,
+                accountName = task.accountId,
+                promptPreview = task.prompt.replace("\n", " ").take(80),
+                success = success,
+                resultSummary = resultSummary.take(100),
+                durationMs = durationMs
+            )
+        )
+        ActivityLogger.log("Riwayat tugas tersimpan (${task.taskId}, ${task.accountId}, ${if (success) "Berhasil" else "Gagal"})")
     }
 
     private fun sendTelegramAlert(message: String) {

@@ -24,10 +24,16 @@ import com.museworkercourier.courier.CourierForegroundService
 import com.museworkercourier.data.ActivityLogger
 import com.museworkercourier.data.AppConfig
 import com.museworkercourier.data.MuseAccount
+import com.museworkercourier.data.TaskHistoryEntry
 import com.museworkercourier.databinding.ActivityMainBinding
 import com.museworkercourier.databinding.ItemAccountBinding
 import com.museworkercourier.webview.WebViewTaskRunner
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -109,17 +115,18 @@ class MainActivity : AppCompatActivity() {
                 false
             )
             rowBinding.tvAccountName.text = "${account.name} (slot ${account.slot})"
+            val tokenUsage = config.getAccountTokenUsage(account.slot)
             when (config.getAccountLoginStatus(account.slot)) {
                 AppConfig.STATUS_LOGIN -> {
-                    rowBinding.tvAccountStatus.text = "Status: Login"
+                    rowBinding.tvAccountStatus.text = "Status: Login  |  Token: $tokenUsage"
                     rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#2E7D32"))
                 }
                 AppConfig.STATUS_EXPIRED -> {
-                    rowBinding.tvAccountStatus.text = "Status: Logout/Expired"
+                    rowBinding.tvAccountStatus.text = "Status: Logout/Expired  |  Token: $tokenUsage"
                     rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#C62828"))
                 }
                 else -> {
-                    rowBinding.tvAccountStatus.text = "Status: Belum dicek"
+                    rowBinding.tvAccountStatus.text = "Status: Belum dicek  |  Token: $tokenUsage"
                     rowBinding.tvAccountStatus.setTextColor(Color.parseColor("#757575"))
                 }
             }
@@ -224,6 +231,138 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearLog.setOnClickListener {
             ActivityLogger.clear()
         }
+
+        binding.btnTestAllAccounts.setOnClickListener {
+            runTestAllAccounts()
+        }
+
+        binding.btnTaskHistory.setOnClickListener {
+            showTaskHistoryDialog()
+        }
+    }
+
+    private fun runTestAllAccounts() {
+        val allAccounts = config.getAccounts()
+        val loginAccounts = allAccounts.filter { config.getAccountLoginStatus(it.slot) == AppConfig.STATUS_LOGIN }
+        val skippedAccounts = allAccounts.filter { config.getAccountLoginStatus(it.slot) != AppConfig.STATUS_LOGIN }
+
+        if (loginAccounts.isEmpty()) {
+            Toast.makeText(this, "Tidak ada akun berstatus Login untuk dites.", Toast.LENGTH_SHORT).show()
+            ActivityLogger.log("Tes Semua Akun dibatalkan: tidak ada akun berstatus Login.")
+            return
+        }
+
+        binding.btnTestAllAccounts.isEnabled = false
+        binding.btnTestAllAccounts.text = "Mengetes..."
+        ActivityLogger.log("Tes Semua Akun dimulai (${loginAccounts.size} akun Login, ${skippedAccounts.size} dilewati)...")
+
+        lifecycleScope.launch {
+            val runner = WebViewTaskRunner(applicationContext)
+            val testPrompt = "Balas singkat dengan satu kata: OK"
+            val tsFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+
+            val results = loginAccounts.map { acc ->
+                async {
+                    val startMs = System.currentTimeMillis()
+                    val res = runner.runPrompt(acc.name, testPrompt)
+                    val durMs = System.currentTimeMillis() - startMs
+                    val durSec = String.format(Locale.US, "%.1f dtk", durMs / 1000.0)
+                    val ts = tsFormat.format(Date())
+
+                    res.fold(
+                        onSuccess = { wvRes ->
+                            val preview = wvRes.text.replace("\n", " ").take(45)
+                            val usageStr = wvRes.tokenUsage ?: "tidak tersedia"
+                            ActivityLogger.log("Tes ${acc.name}: BERHASIL ($durSec, Token: $usageStr) -> '$preview'")
+                            config.addTaskHistory(
+                                TaskHistoryEntry(
+                                    timestamp = ts,
+                                    taskId = "TEST",
+                                    accountName = acc.name,
+                                    promptPreview = testPrompt,
+                                    success = true,
+                                    resultSummary = preview,
+                                    durationMs = durMs
+                                )
+                            )
+                            "✅ ${acc.name} ($durSec) | Token: $usageStr\n   Jawaban: $preview"
+                        },
+                        onFailure = { err ->
+                            val errMsg = (err.message ?: err.javaClass.simpleName).replace("\n", " ").take(80)
+                            ActivityLogger.log("Tes ${acc.name}: GAGAL ($durSec) -> $errMsg")
+                            config.addTaskHistory(
+                                TaskHistoryEntry(
+                                    timestamp = ts,
+                                    taskId = "TEST",
+                                    accountName = acc.name,
+                                    promptPreview = testPrompt,
+                                    success = false,
+                                    resultSummary = errMsg,
+                                    durationMs = durMs
+                                )
+                            )
+                            "❌ ${acc.name} ($durSec)\n   Error: $errMsg"
+                        }
+                    )
+                }
+            }.awaitAll()
+
+            ActivityLogger.log("Riwayat tugas tersimpan untuk ${loginAccounts.size} akun tes.")
+            renderAccountsList()
+            binding.btnTestAllAccounts.isEnabled = true
+            binding.btnTestAllAccounts.text = "Tes Semua Akun"
+
+            val summaryText = buildString {
+                results.forEach {
+                    appendLine(it)
+                    appendLine()
+                }
+                if (skippedAccounts.isNotEmpty()) {
+                    appendLine("Dilewati (belum Login):")
+                    skippedAccounts.forEach { appendLine("⏭ ${it.name}") }
+                }
+            }.trim()
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Hasil Tes Semua Akun")
+                .setMessage(summaryText)
+                .setPositiveButton("Tutup", null)
+                .show()
+        }
+    }
+
+    private fun showTaskHistoryDialog() {
+        val history = config.getTaskHistory()
+        val message = if (history.isEmpty()) {
+            "Belum ada riwayat tugas yang tersimpan."
+        } else {
+            history.joinToString("\n\n") { item ->
+                val status = if (item.success) "✅ Berhasil" else "❌ Gagal"
+                val durSec = String.format(Locale.US, "%.1f dtk", item.durationMs / 1000.0)
+                "[${item.timestamp}] ${item.accountName} (${item.taskId}) • $status ($durSec)\nPrompt: ${item.promptPreview}\nHasil: ${item.resultSummary}"
+            }
+        }
+
+        val textView = android.widget.TextView(this).apply {
+            text = message
+            textSize = 12f
+            setPadding(36, 24, 36, 24)
+            setTextIsSelectable(true)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(textView)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Riwayat Tugas (${history.size})")
+            .setView(scroll)
+            .setPositiveButton("Tutup", null)
+            .setNeutralButton("Hapus Riwayat") { _, _ ->
+                config.clearTaskHistory()
+                ActivityLogger.log("Riwayat tugas dibersihkan.")
+                Toast.makeText(this, "Riwayat tugas dihapus", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun saveConfigFromUi() {

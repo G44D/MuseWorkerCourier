@@ -65,12 +65,24 @@ object MuseJsBridge {
             (function() {
                 window['$varName'] = null;
                 function formatReset(raw) {
-                    if (!raw) return '';
+                    if (raw === undefined || raw === null || raw === '') return '';
                     try {
-                        var d = new Date(raw);
-                        if (isNaN(d.getTime())) return String(raw).slice(0, 16);
+                        var s = String(raw).trim();
+                        var ms;
+                        if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+                            var num = Number(s);
+                            ms = num < 100000000000 ? num * 1000 : num;
+                        } else {
+                            ms = Date.parse(s);
+                        }
+                        if (isNaN(ms)) return s.slice(0, 16);
+                        var jkt = new Date(ms + 7 * 3600 * 1000);
                         var months = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
-                        return d.getDate() + ' ' + months[d.getMonth()];
+                        var hh = String(jkt.getUTCHours());
+                        if (hh.length < 2) hh = '0' + hh;
+                        var mm = String(jkt.getUTCMinutes());
+                        if (mm.length < 2) mm = '0' + mm;
+                        return jkt.getUTCDate() + ' ' + months[jkt.getUTCMonth()] + ' ' + hh + '.' + mm;
                     } catch (e) {
                         return '';
                     }
@@ -173,23 +185,32 @@ object MuseJsBridge {
 
                     function scanChunks(list) {
                         var idx = 0;
-                        function nextChunk() {
+                        var batchSize = 5;
+                        function nextBatch() {
                             if (idx >= list.length) return Promise.resolve('');
-                            var u = list[idx++];
-                            return fetch(u).then(function(r) { return r.text(); }).then(function(code) {
-                                var pos = code.indexOf('fetchSubscriptionAction');
-                                if (pos !== -1) {
-                                    var slice = code.slice(Math.max(0, pos - 300), Math.min(code.length, pos + 300));
-                                    var m = slice.match(/["']([0-9a-f]{32,64})["']/i);
-                                    if (m && m[1]) {
-                                        window.__courierSubActionId = m[1];
-                                        return m[1];
+                            var batch = list.slice(idx, idx + batchSize);
+                            idx += batchSize;
+                            return Promise.all(batch.map(function(u) {
+                                return fetch(u).then(function(r) { return r.text(); }).then(function(code) {
+                                    var pos = code.indexOf('fetchSubscriptionAction');
+                                    if (pos !== -1) {
+                                        var slice = code.slice(Math.max(0, pos - 300), Math.min(code.length, pos + 300));
+                                        var m = slice.match(/["']([0-9a-f]{32,64})["']/i);
+                                        if (m && m[1]) return m[1];
+                                    }
+                                    return '';
+                                }).catch(function() { return ''; });
+                            })).then(function(results) {
+                                for (var r = 0; r < results.length; r++) {
+                                    if (results[r]) {
+                                        window.__courierSubActionId = results[r];
+                                        return results[r];
                                     }
                                 }
-                                return nextChunk();
-                            }).catch(function() { return nextChunk(); });
+                                return nextBatch();
+                            });
                         }
-                        return nextChunk();
+                        return nextBatch();
                     }
 
                     return scanChunks(urls).then(function(found) {
@@ -450,16 +471,40 @@ object MuseJsBridge {
 
     fun buildPollNewBubbleJs(oldSigsJson: String, prompt: String): String {
         val quotedPromptSnippet = JSONObject.quote(prompt.trim().take(40))
+        val quotedFullPrompt = JSONObject.quote(prompt.trim())
         return """
-            (function(oldSigs, promptSnippet) {
+            (function(oldSigs, promptSnippet, fullPrompt) {
+                function escapeRe(s) {
+                    return String(s).replace(/[.*+?^${'$'}{}()|[\]\\]/g, '\\$&');
+                }
+                function stripPromptAndLabels(raw, fp) {
+                    if (!raw) return '';
+                    var t = String(raw).trim();
+                    if (fp && fp.length >= 2) {
+                        var fpRe = new RegExp('(?:^|\\s)(?:Anda|You)\\s*:\\s*' + escapeRe(fp), 'gi');
+                        t = t.replace(fpRe, ' ').trim();
+                        if (t === fp) return '';
+                        if (t.indexOf(fp) === 0) {
+                            t = t.slice(fp.length).trim();
+                        }
+                        var idxTail = t.lastIndexOf(fp);
+                        if (idxTail > 0 && idxTail >= t.length - fp.length - 12) {
+                            var prefix = t.slice(0, idxTail).replace(/(?:Anda|You)\s*:\s*$/i, '').trim();
+                            if (prefix) t = prefix;
+                        }
+                    }
+                    t = t.replace(/^(?:Pesan asisten|Assistant|Muse|Boone|Anda|You)\s*:\s*/i, '').trim();
+                    t = t.replace(/\s+(?:Anda|You)\s*:\s*$/i, '').trim();
+                    return t;
+                }
                 function cleanText(el) {
                     if (!el) return '';
                     var clone = el.cloneNode(true);
-                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea');
+                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea, [data-message-author-role="user"], [data-role="user"], [class*="hatch-user"], [data-testid*="user" i]');
                     for (var i = 0; i < noise.length; i++) {
                         noise[i].remove();
                     }
-                    return (clone.innerText || clone.textContent || '').trim();
+                    return stripPromptAndLabels((clone.innerText || clone.textContent || '').trim(), fullPrompt);
                 }
 
                 var generating = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
@@ -484,30 +529,40 @@ object MuseJsBridge {
                     }
                 }
 
-                // Multi-selector fallback for assistant messages
-                var msgSelectors = [
+                // Multi-selector fallback for assistant messages (specific assistant bubbles first, broader wrappers last)
+                var specificSelectors = [
                     '[class*="hatch-agent-bubble"]',
-                    'div[class*="hatch-chat-group"]',
                     '[data-message-author-role="assistant"]',
                     '[data-role="assistant"]',
                     '[data-testid*="assistant" i]',
+                    '[class*="assistant" i]'
+                ];
+                var broadSelectors = [
+                    'div[class*="hatch-chat-group"]',
                     '[data-testid*="message" i]',
-                    '[class*="assistant" i]',
                     '[class*="markdown" i]',
                     '[class*="prose" i]',
                     'article'
                 ];
                 var bubbles = [];
-                for (var s = 0; s < msgSelectors.length; s++) {
-                    var found = document.querySelectorAll(msgSelectors[s]);
-                    if (found && found.length > 0) {
-                        for (var f = 0; f < found.length; f++) {
-                            var fel = found[f];
-                            if (fel.closest('nav, header, aside, form') || fel.querySelector('textarea')) continue;
-                            if (bubbles.indexOf(fel) === -1) bubbles.push(fel);
+                function collectBySelectors(selList) {
+                    var list = [];
+                    for (var s = 0; s < selList.length; s++) {
+                        var found = document.querySelectorAll(selList[s]);
+                        if (found && found.length > 0) {
+                            for (var f = 0; f < found.length; f++) {
+                                var fel = found[f];
+                                if (fel.closest('nav, header, aside, form') || fel.querySelector('textarea')) continue;
+                                if (list.indexOf(fel) === -1) list.push(fel);
+                            }
                         }
                     }
+                    return list;
                 }
+                var specificBubbles = collectBySelectors(specificSelectors);
+                var broadBubbles = collectBySelectors(broadSelectors);
+                // Check specific assistant bubbles first; only append broad wrappers after them
+                bubbles = broadBubbles.concat(specificBubbles);
 
                 var newText = '';
                 var hasNew = false;
@@ -741,6 +796,7 @@ object MuseJsBridge {
                             var afterPrompt = curChatText.slice(pIdx + promptSnippet.length).trim();
                             // Strip common trailing composer UI labels
                             afterPrompt = afterPrompt.replace(/\s*(Send|Stop|Kirim pesan|Ask anything|Type a message.*)$/i, '').trim();
+                            afterPrompt = stripPromptAndLabels(afterPrompt, fullPrompt);
                             if (afterPrompt.length >= 2) {
                                 hasNew = true;
                                 newText = afterPrompt;
@@ -760,7 +816,7 @@ object MuseJsBridge {
                     hasCanvas: hasCanvas,
                     generating: generating
                 });
-            })($oldSigsJson, $quotedPromptSnippet);
+            })($oldSigsJson, $quotedPromptSnippet, $quotedFullPrompt);
         """.trimIndent()
     }
 

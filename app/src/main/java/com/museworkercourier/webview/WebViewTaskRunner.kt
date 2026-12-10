@@ -91,7 +91,10 @@ class WebViewTaskRunner(private val context: Context) {
                     val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
                     appConfig.setAccountLoginStatus(slot, newStatus)
                     if (isLoggedIn) {
-                        appConfig.setAccountTokenUsage(slot, tokenUsage ?: "tidak tersedia")
+                        val existing = appConfig.getAccountTokenUsage(slot)
+                        if (tokenUsage != null || existing == "tidak tersedia") {
+                            appConfig.setAccountTokenUsage(slot, tokenUsage ?: "tidak tersedia")
+                        }
                     }
                     safeUnbind()
                     if (cont.isActive) {

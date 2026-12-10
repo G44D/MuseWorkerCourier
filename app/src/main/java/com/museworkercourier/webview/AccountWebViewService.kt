@@ -238,11 +238,31 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         }
     }
 
+    private fun cleanAnswerText(raw: String, prompt: String): String {
+        var t = raw.trim()
+        val p = prompt.trim()
+        if (p.length >= 2) {
+            val escaped = Regex.escape(p)
+            t = t.replace(Regex("""(?i)(?:^|\s)(?:Anda|You)\s*:\s*$escaped"""), " ").trim()
+            if (t.startsWith(p)) {
+                t = t.removePrefix(p).trim()
+            }
+            val tailIdx = t.lastIndexOf(p)
+            if (tailIdx > 0 && tailIdx >= t.length - p.length - 12) {
+                val prefix = t.substring(0, tailIdx).replace(Regex("""(?i)(?:Anda|You)\s*:\s*$"""), "").trim()
+                if (prefix.isNotEmpty()) t = prefix
+            }
+        }
+        t = t.replace(Regex("""(?i)^(?:Pesan asisten|Assistant|Muse|Boone|Anda|You)\s*:\s*"""), "").trim()
+        t = t.replace(Regex("""(?i)\s+(?:Anda|You)\s*:\s*$"""), "").trim()
+        return t.ifBlank { raw.trim() }
+    }
+
     private suspend fun fetchTokenUsageViaServerAction(): Pair<String?, String> {
         return try {
             val varName = "__courierSubUsage_${System.currentTimeMillis()}"
             evaluateJsRaw(MuseJsBridge.buildFetchSubscriptionActionToWindowJs(varName))
-            val deadline = System.currentTimeMillis() + 10_000L
+            val deadline = System.currentTimeMillis() + 20_000L
             while (System.currentTimeMillis() < deadline) {
                 val res = evaluateJsString("window['$varName'] || ''")
                 if (res.startsWith("OK_JSON:")) {
@@ -308,6 +328,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         val reason = obj.optString("reason", "")
                         if (reason.isNotBlank()) lastReason = reason
                         if (status == "LOGIN") {
+                            delay(1000L)
                             val (usage, reasonUsage) = fetchTokenUsageViaServerAction()
                             if (usage != null) {
                                 sendLog("Pemakaian token ($accountId): $usage")
@@ -707,10 +728,11 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
 
                 // Resolve output file (NEVER return thumbnail <img> on a video task!)
                 val outputFilePath = resolveOutputFileIfAny(finalState, isVideoTask)
+                val cleanedAnswer = cleanAnswerText(answerText, prompt)
                 val finalText = if (outputFilePath == null && !extraNote.isNullOrBlank()) {
-                    "$answerText\n\n$extraNote"
+                    "$cleanedAnswer\n\n$extraNote"
                 } else {
-                    answerText
+                    cleanedAnswer
                 }
                 val (tokenUsage, tokenReason) = fetchTokenUsageViaServerAction()
                 if (!tokenUsage.isNullOrBlank()) {

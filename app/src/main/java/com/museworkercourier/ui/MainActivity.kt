@@ -273,6 +273,7 @@ class MainActivity : AppCompatActivity() {
                 runner.checkLoginStatus(mainAccount.slot, mainAccount.name)
                 val mainUsage = config.getAccountTokenUsage(mainAccount.slot)
                 ActivityLogger.log("Token ${mainAccount.name}: $mainUsage")
+                renderAccountsList()
                 "⏭ ${mainAccount.name}: Dilewati (akun utama)\n   Token: $mainUsage"
             } else {
                 null

@@ -245,9 +245,36 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
             val deadline = System.currentTimeMillis() + 10_000L
             while (System.currentTimeMillis() < deadline) {
                 val res = evaluateJsString("window['$varName'] || ''")
+                if (res.startsWith("OK_JSON:")) {
+                    val obj = try {
+                        JSONObject(res.removePrefix("OK_JSON:"))
+                    } catch (_: Throwable) {
+                        JSONObject()
+                    }
+                    val display = obj.optString("display", "").trim()
+                    val hasPct = obj.optBoolean("hasPct", false)
+                    val snippet = obj.optString("snippet", "").trim()
+                    if (!hasPct && snippet.isNotBlank()) {
+                        sendLog("Diagnostik token ($accountId, persen tidak ketemu): $snippet")
+                    }
+                    return if (display.isNotBlank()) (display to "ok") else (null to "empty_value")
+                }
                 if (res.startsWith("OK:")) {
                     val value = res.removePrefix("OK:").trim()
                     return if (value.isNotBlank()) (value to "ok") else (null to "empty_value")
+                }
+                if (res.startsWith("NONE_JSON:")) {
+                    val obj = try {
+                        JSONObject(res.removePrefix("NONE_JSON:"))
+                    } catch (_: Throwable) {
+                        JSONObject()
+                    }
+                    val reason = obj.optString("reason", "empty_parse").ifBlank { "empty_parse" }
+                    val snippet = obj.optString("snippet", "").trim()
+                    if (snippet.isNotBlank()) {
+                        sendLog("Diagnostik token ($accountId, $reason): $snippet")
+                    }
+                    return null to reason
                 }
                 if (res.startsWith("NONE:")) {
                     return null to res.removePrefix("NONE:").ifBlank { "unknown" }

@@ -69,30 +69,90 @@ object MuseJsBridge {
                     try {
                         var d = new Date(raw);
                         if (isNaN(d.getTime())) return String(raw).slice(0, 16);
-                        var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+                        var months = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
                         return d.getDate() + ' ' + months[d.getMonth()];
                     } catch (e) {
                         return '';
                     }
                 }
+                function sanitizeSnippet(raw) {
+                    if (!raw) return '';
+                    var s = String(raw).replace(/[\r\n]+/g, ' ');
+                    s = s.replace(/("(?:cookie|token|access_token|refresh_token|session|secret|authorization|auth)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2');
+                    return s.slice(0, 500);
+                }
+                function findField(src, namesRe) {
+                    var reStr = new RegExp('(?:"|\\\\")(?:' + namesRe + ')(?:"|\\\\")\\s*:\\s*(?:"|\\\\")([^"\\\\]+)(?:"|\\\\")');
+                    var mStr = src.match(reStr);
+                    if (mStr && mStr[1] !== undefined) return mStr[1].trim();
+                    var reNum = new RegExp('(?:"|\\\\")(?:' + namesRe + ')(?:"|\\\\")\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)');
+                    var mNum = src.match(reNum);
+                    if (mNum && mNum[1] !== undefined) return mNum[1].trim();
+                    return '';
+                }
                 function parseFlightResponse(txt) {
-                    if (!txt) return '';
-                    var labelMatch = txt.match(/"(?:usage_row_label|usageRowLabel)"\s*:\s*"([^"]+)"/);
-                    var pctMatch = txt.match(/"(?:percent_used|percentUsed)"\s*:\s*([0-9]+(?:\.[0-9]+)?)/);
-                    var resetMatch = txt.match(/"(?:resets_at|resetsAt)"\s*:\s*"([^"]+)"/);
-                    var quotaMatch = txt.match(/"(?:quota_status|quotaStatus)"\s*:\s*"([^"]+)"/);
+                    if (!txt) return { display: '', hasPct: false, snippet: '' };
+                    var norm = String(txt).replace(/\\"/g, '"');
 
-                    var mainLabel = labelMatch ? labelMatch[1].trim() : '';
-                    if (!mainLabel && pctMatch) {
-                        mainLabel = 'Used ' + pctMatch[1] + '%';
-                    }
-                    if (!mainLabel && quotaMatch) {
-                        mainLabel = quotaMatch[1].trim();
-                    }
-                    if (!mainLabel) return '';
+                    var pctRaw = findField(norm, 'percent_used|percentUsed');
+                    var pctNumMatch = pctRaw ? pctRaw.match(/[0-9]+(?:\.[0-9]+)?/) : null;
+                    var pctVal = pctNumMatch ? pctNumMatch[0] : '';
 
-                    var resetStr = resetMatch ? formatReset(resetMatch[1]) : '';
-                    return resetStr ? (mainLabel + ' (Reset: ' + resetStr + ')') : mainLabel;
+                    var rowLabel = findField(norm, 'usage_row_label|usageRowLabel');
+                    var rowValueLabel = findField(norm, 'usage_row_value_label|usageRowValueLabel');
+                    var quotaStatus = findField(norm, 'quota_status|quotaStatus');
+                    var resetRaw = findField(norm, 'resets_at|resetsAt');
+                    var topupBal = findField(norm, 'topup_balance|topupBalance');
+                    var topupTot = findField(norm, 'topup_total|topupTotal');
+
+                    // Fallback: if percent_used not found, check if usage_row_value_label has a %
+                    if (!pctVal && rowValueLabel) {
+                        var pctInVal = rowValueLabel.match(/([0-9]+(?:\.[0-9]+)?)\s*%/);
+                        if (pctInVal) pctVal = pctInVal[1];
+                    }
+
+                    var parts = [];
+                    if (pctVal) {
+                        parts.push('Used ' + pctVal + '%');
+                    }
+
+                    var textLabel = rowLabel || quotaStatus || '';
+                    if (textLabel) {
+                        var lowerText = textLabel.toLowerCase();
+                        var alreadyHasUsed = pctVal && lowerText.indexOf('used ' + pctVal.toLowerCase() + '%') !== -1;
+                        if (!alreadyHasUsed) {
+                            parts.push(textLabel);
+                        }
+                    }
+
+                    if (rowValueLabel && !pctVal) {
+                        if (!textLabel || textLabel.indexOf(rowValueLabel) === -1) {
+                            parts.push(rowValueLabel);
+                        }
+                    }
+
+                    if (quotaStatus && rowLabel && quotaStatus !== rowLabel && parts.join(' ').indexOf(quotaStatus) === -1) {
+                        parts.push(quotaStatus);
+                    }
+
+                    if (topupBal && topupTot && Number(topupTot) > 0) {
+                        parts.push('Topup ' + topupBal + '/' + topupTot);
+                    } else if (topupBal && Number(topupBal) > 0) {
+                        parts.push('+Extra ' + topupBal);
+                    }
+
+                    var mainLabel = parts.join(' · ').trim();
+                    if (!mainLabel) {
+                        return { display: '', hasPct: false, snippet: sanitizeSnippet(txt) };
+                    }
+
+                    var resetStr = resetRaw ? formatReset(resetRaw) : '';
+                    var display = resetStr ? (mainLabel + ' (Reset: ' + resetStr + ')') : mainLabel;
+                    return {
+                        display: display,
+                        hasPct: !!pctVal,
+                        snippet: pctVal ? '' : sanitizeSnippet(txt)
+                    };
                 }
                 function findActionId() {
                     if (window.__courierSubActionId) return Promise.resolve(window.__courierSubActionId);
@@ -177,24 +237,28 @@ object MuseJsBridge {
                     }
                     // Try root muse.ai first, then fallback to current page pathname
                     return postAction(location.origin + '/', actionId).then(function(res1) {
-                        var parsed1 = res1.ok ? parseFlightResponse(res1.text) : '';
-                        if (parsed1) {
-                            window['$varName'] = 'OK:' + parsed1;
+                        var parsed1 = res1.ok ? parseFlightResponse(res1.text) : { display: '', hasPct: false, snippet: '' };
+                        if (parsed1.display) {
+                            window['$varName'] = 'OK_JSON:' + JSON.stringify(parsed1);
                             return;
                         }
                         if (location.pathname && location.pathname !== '/') {
                             return postAction(location.origin + location.pathname, actionId).then(function(res2) {
-                                var parsed2 = res2.ok ? parseFlightResponse(res2.text) : '';
-                                if (parsed2) {
-                                    window['$varName'] = 'OK:' + parsed2;
+                                var parsed2 = res2.ok ? parseFlightResponse(res2.text) : { display: '', hasPct: false, snippet: '' };
+                                if (parsed2.display) {
+                                    window['$varName'] = 'OK_JSON:' + JSON.stringify(parsed2);
                                 } else if (!res2.ok) {
                                     window['$varName'] = 'NONE:http_' + res2.status;
                                 } else {
-                                    window['$varName'] = 'NONE:empty_parse';
+                                    window['$varName'] = 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed2.snippet || '' });
                                 }
                             });
                         }
-                        window['$varName'] = !res1.ok ? ('NONE:http_' + res1.status) : 'NONE:empty_parse';
+                        if (!res1.ok) {
+                            window['$varName'] = 'NONE:http_' + res1.status;
+                        } else {
+                            window['$varName'] = 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed1.snippet || '' });
+                        }
                     });
                 }).catch(function(err) {
                     window['$varName'] = 'NONE:' + (err && err.message ? err.message : 'err');

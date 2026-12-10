@@ -60,10 +60,14 @@ object MuseJsBridge {
         })();
     """
 
-    fun buildFetchSubscriptionActionToWindowJs(varName: String): String {
+    fun buildFetchSubscriptionActionToWindowJs(varName: String, cachedActionId: String = ""): String {
+        val quotedCachedId = JSONObject.quote(cachedActionId.trim())
         return """
-            (function() {
+            (function(cachedId) {
                 window['$varName'] = null;
+                if (cachedId) {
+                    window.__courierSubActionId = cachedId;
+                }
                 function formatReset(raw) {
                     if (raw === undefined || raw === null || raw === '') return '';
                     try {
@@ -166,8 +170,8 @@ object MuseJsBridge {
                         snippet: pctVal ? '' : sanitizeSnippet(txt)
                     };
                 }
-                function findActionId() {
-                    if (window.__courierSubActionId) return Promise.resolve(window.__courierSubActionId);
+                function findActionId(forceRescan) {
+                    if (!forceRescan && window.__courierSubActionId) return Promise.resolve(window.__courierSubActionId);
                     var urls = [];
                     function addUrl(u) {
                         if (!u) return;
@@ -251,40 +255,59 @@ object MuseJsBridge {
                     });
                 }
 
-                findActionId().then(function(actionId) {
-                    if (!actionId) {
-                        window['$varName'] = 'NONE:no_action_id';
-                        return;
-                    }
-                    // Try root muse.ai first, then fallback to current page pathname
+                function tryPost(actionId) {
                     return postAction(location.origin + '/', actionId).then(function(res1) {
                         var parsed1 = res1.ok ? parseFlightResponse(res1.text) : { display: '', hasPct: false, snippet: '' };
                         if (parsed1.display) {
-                            window['$varName'] = 'OK_JSON:' + JSON.stringify(parsed1);
-                            return;
+                            parsed1.actionId = actionId;
+                            return { ok: true, value: 'OK_JSON:' + JSON.stringify(parsed1) };
                         }
                         if (location.pathname && location.pathname !== '/') {
                             return postAction(location.origin + location.pathname, actionId).then(function(res2) {
                                 var parsed2 = res2.ok ? parseFlightResponse(res2.text) : { display: '', hasPct: false, snippet: '' };
                                 if (parsed2.display) {
-                                    window['$varName'] = 'OK_JSON:' + JSON.stringify(parsed2);
+                                    parsed2.actionId = actionId;
+                                    return { ok: true, value: 'OK_JSON:' + JSON.stringify(parsed2) };
                                 } else if (!res2.ok) {
-                                    window['$varName'] = 'NONE:http_' + res2.status;
+                                    return { ok: false, value: 'NONE:http_' + res2.status };
                                 } else {
-                                    window['$varName'] = 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed2.snippet || '' });
+                                    return { ok: false, value: 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed2.snippet || '' }) };
                                 }
                             });
                         }
                         if (!res1.ok) {
-                            window['$varName'] = 'NONE:http_' + res1.status;
-                        } else {
-                            window['$varName'] = 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed1.snippet || '' });
+                            return { ok: false, value: 'NONE:http_' + res1.status };
                         }
+                        return { ok: false, value: 'NONE_JSON:' + JSON.stringify({ reason: 'empty_parse', snippet: parsed1.snippet || '' }) };
+                    });
+                }
+
+                findActionId(false).then(function(actionId) {
+                    if (!actionId) {
+                        window['$varName'] = 'NONE:no_action_id';
+                        return;
+                    }
+                    return tryPost(actionId).then(function(result) {
+                        if (result.ok || !cachedId || actionId !== cachedId) {
+                            window['$varName'] = result.value;
+                            return;
+                        }
+                        // Cached action ID failed — re-scan JS chunks once
+                        window.__courierSubActionId = '';
+                        return findActionId(true).then(function(freshId) {
+                            if (!freshId) {
+                                window['$varName'] = 'NONE:no_action_id';
+                                return;
+                            }
+                            return tryPost(freshId).then(function(resFresh) {
+                                window['$varName'] = resFresh.value;
+                            });
+                        });
                     });
                 }).catch(function(err) {
                     window['$varName'] = 'NONE:' + (err && err.message ? err.message : 'err');
                 });
-            })();
+            })($quotedCachedId);
         """.trimIndent()
     }
 
@@ -479,28 +502,36 @@ object MuseJsBridge {
                 }
                 function stripPromptAndLabels(raw, fp) {
                     if (!raw) return '';
-                    var t = String(raw).trim();
+                    var t = String(raw).replace(/\s+/g, ' ').trim();
                     if (fp && fp.length >= 2) {
-                        var fpRe = new RegExp('(?:^|\\s)(?:Anda|You)\\s*:\\s*' + escapeRe(fp), 'gi');
+                        var normFp = String(fp).replace(/\s+/g, ' ').trim();
+                        var fpRe = new RegExp('(?:^|\\s)(?:Pesan\\s+pengguna|Anda|You|User)\\s*:\\s*' + escapeRe(normFp), 'gi');
                         t = t.replace(fpRe, ' ').trim();
-                        if (t === fp) return '';
-                        if (t.indexOf(fp) === 0) {
-                            t = t.slice(fp.length).trim();
+                        if (t === normFp) return '';
+                        if (t.indexOf(normFp) === 0) {
+                            t = t.slice(normFp.length).trim();
                         }
-                        var idxTail = t.lastIndexOf(fp);
-                        if (idxTail > 0 && idxTail >= t.length - fp.length - 12) {
-                            var prefix = t.slice(0, idxTail).replace(/(?:Anda|You)\s*:\s*$/i, '').trim();
+                        var idxTail = t.lastIndexOf(normFp);
+                        if (idxTail > 0 && idxTail >= t.length - normFp.length - 24) {
+                            var prefix = t.slice(0, idxTail).replace(/(?:Pesan\s+pengguna|Anda|You|User)\s*:\s*$/i, '').trim();
                             if (prefix) t = prefix;
                         }
                     }
-                    t = t.replace(/^(?:Pesan asisten|Assistant|Muse|Boone|Anda|You)\s*:\s*/i, '').trim();
-                    t = t.replace(/\s+(?:Anda|You)\s*:\s*$/i, '').trim();
+                    t = t.replace(/(?:^|\s)(?:Pesan\s+pengguna|Pesan\s+asisten|Assistant|User|Muse|Boone|Anda|You)\s*:\s*/gi, ' ').trim();
+                    t = t.replace(/(?:^|\s)(?:\d{1,2}\s+(?:Jan|Feb|Mar|Apr|Mei|May|Jun|Jul|Agu|Aug|Sep|Okt|Oct|Nov|Des|Dec)(?:\s+\d{4})?(?:\s+\d{1,2}[:.]\d{2})?|\d{1,2}[:.]\d{2}(?:\s*(?:AM|PM))?)(?=\s|$)/gi, ' ').trim();
+                    t = t.replace(/\s{2,}/g, ' ').trim();
                     return t;
                 }
                 function cleanText(el) {
                     if (!el) return '';
-                    var clone = el.cloneNode(true);
-                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea, [data-message-author-role="user"], [data-role="user"], [class*="hatch-user"], [data-testid*="user" i]');
+                    var target = el;
+                    // If el is a broad wrapper, prefer an inner assistant/markdown element that doesn't contain the prompt
+                    var inner = el.querySelector('[class*="hatch-agent-bubble"], [data-message-author-role="assistant"], [data-role="assistant"], [class*="assistant" i], [class*="markdown" i], [class*="prose" i]');
+                    if (inner && (!fullPrompt || (inner.innerText || '').indexOf(promptSnippet) === -1)) {
+                        target = inner;
+                    }
+                    var clone = target.cloneNode(true);
+                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea, time, [data-message-author-role="user"], [data-role="user"], [class*="hatch-user"], [data-testid*="user" i]');
                     for (var i = 0; i < noise.length; i++) {
                         noise[i].remove();
                     }

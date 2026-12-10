@@ -77,6 +77,15 @@ class AppConfig(context: Context) {
             plainPrefs.edit().putBoolean(KEY_WORKER_ENABLED, value).apply()
         }
 
+    var subscriptionActionId: String
+        get() = plainPrefs.getString(KEY_SUBSCRIPTION_ACTION_ID, "") ?: ""
+        set(value) {
+            val trimmed = value.trim()
+            if (trimmed.isNotEmpty()) {
+                plainPrefs.edit().putString(KEY_SUBSCRIPTION_ACTION_ID, trimmed).apply()
+            }
+        }
+
     fun getAccounts(): List<MuseAccount> {
         val raw = plainPrefs.getString(KEY_ACCOUNTS_JSON, null)
         if (raw.isNullOrBlank()) {
@@ -287,5 +296,6 @@ class AppConfig(context: Context) {
         private const val KEY_LOGIN_STATUS_PREFIX = "account_login_status_"
         private const val KEY_TOKEN_USAGE_PREFIX = "account_token_usage_"
         private const val KEY_TASK_HISTORY_JSON = "task_history_json"
+        private const val KEY_SUBSCRIPTION_ACTION_ID = "subscription_action_id"
     }
 }

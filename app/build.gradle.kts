@@ -11,8 +11,8 @@ android {
         applicationId = "com.museworkercourier"
         minSdk = 28
         targetSdk = 33
-        versionCode = 24
-        versionName = "3.3"
+        versionCode = 25
+        versionName = "3.4"
     }
 
     buildTypes {

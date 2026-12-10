@@ -183,18 +183,21 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 MSG_CHECK_LOGIN -> {
                     val replyTo = msg.replyTo ?: return
                     val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
+                    val cachedActionId = msg.data.getString(KEY_CACHED_ACTION_ID).orEmpty()
                     serviceScope.launch {
                         activeReplyTo = replyTo
                         activeRequestId = requestId
-                        val (loggedIn, reason, tokenUsage) = checkLoginStateOnMuse()
+                        val checkRes = checkLoginStateOnMuse(cachedActionId)
                         activeReplyTo = null
                         activeRequestId = ""
                         val replyMsg = Message.obtain(null, MSG_CHECK_LOGIN_RESULT).apply {
                             data = Bundle().apply {
                                 putString(KEY_REQUEST_ID, requestId)
-                                putBoolean(KEY_IS_LOGGED_IN, loggedIn)
-                                putString(KEY_RESULT_OR_ERROR, reason)
-                                tokenUsage?.let { putString(KEY_TOKEN_USAGE, it) }
+                                putBoolean(KEY_IS_LOGGED_IN, checkRes.isLoggedIn)
+                                putString(KEY_RESULT_OR_ERROR, checkRes.reason)
+                                checkRes.tokenUsage?.let { putString(KEY_TOKEN_USAGE, it) }
+                                checkRes.foundActionId?.let { putString(KEY_FOUND_ACTION_ID, it) }
+                                checkRes.tokenReason?.let { putString(KEY_TOKEN_REASON, it) }
                             }
                         }
                         try {
@@ -209,11 +212,12 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     val prompt = msg.data.getString(KEY_PROMPT).orEmpty()
                     val requestId = msg.data.getString(KEY_REQUEST_ID).orEmpty()
                     val inputFilePath = msg.data.getString(KEY_INPUT_FILE_PATH)
+                    val cachedActionId = msg.data.getString(KEY_CACHED_ACTION_ID).orEmpty()
 
                     serviceScope.launch {
                         activeReplyTo = replyTo
                         activeRequestId = requestId
-                        val execResult = executePromptOnMuse(prompt, inputFilePath)
+                        val execResult = executePromptOnMuse(prompt, inputFilePath, cachedActionId)
                         activeReplyTo = null
                         activeRequestId = ""
                         val replyMsg = Message.obtain(null, MSG_TASK_RESULT).apply {
@@ -223,6 +227,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                                 putString(KEY_RESULT_OR_ERROR, execResult.textOrError)
                                 putBoolean(KEY_IS_LOGGED_IN, execResult.isLoggedIn)
                                 execResult.tokenUsage?.let { putString(KEY_TOKEN_USAGE, it) }
+                                execResult.foundActionId?.let { putString(KEY_FOUND_ACTION_ID, it) }
+                                execResult.tokenReason?.let { putString(KEY_TOKEN_REASON, it) }
                                 execResult.outputFilePath?.let { putString(KEY_OUTPUT_FILE_PATH, it) }
                             }
                         }
@@ -239,29 +245,41 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
     }
 
     private fun cleanAnswerText(raw: String, prompt: String): String {
-        var t = raw.trim()
-        val p = prompt.trim()
+        var t = raw.replace(Regex("""\s+"""), " ").trim()
+        val p = prompt.replace(Regex("""\s+"""), " ").trim()
         if (p.length >= 2) {
             val escaped = Regex.escape(p)
-            t = t.replace(Regex("""(?i)(?:^|\s)(?:Anda|You)\s*:\s*$escaped"""), " ").trim()
+            t = t.replace(Regex("""(?i)(?:^|\s)(?:Pesan\s+pengguna|Anda|You|User)\s*:\s*$escaped"""), " ").trim()
             if (t.startsWith(p)) {
                 t = t.removePrefix(p).trim()
             }
             val tailIdx = t.lastIndexOf(p)
-            if (tailIdx > 0 && tailIdx >= t.length - p.length - 12) {
-                val prefix = t.substring(0, tailIdx).replace(Regex("""(?i)(?:Anda|You)\s*:\s*$"""), "").trim()
+            if (tailIdx > 0 && tailIdx >= t.length - p.length - 24) {
+                val prefix = t.substring(0, tailIdx)
+                    .replace(Regex("""(?i)(?:Pesan\s+pengguna|Anda|You|User)\s*:\s*$"""), "")
+                    .trim()
                 if (prefix.isNotEmpty()) t = prefix
             }
         }
-        t = t.replace(Regex("""(?i)^(?:Pesan asisten|Assistant|Muse|Boone|Anda|You)\s*:\s*"""), "").trim()
-        t = t.replace(Regex("""(?i)\s+(?:Anda|You)\s*:\s*$"""), "").trim()
+        t = t.replace(Regex("""(?i)(?:^|\s)(?:Pesan\s+pengguna|Pesan\s+asisten|Assistant|User|Muse|Boone|Anda|You)\s*:\s*"""), " ").trim()
+        t = t.replace(
+            Regex("""(?i)(?:^|\s)(?:\d{1,2}\s+(?:Jan|Feb|Mar|Apr|Mei|May|Jun|Jul|Agu|Aug|Sep|Okt|Oct|Nov|Des|Dec)(?:\s+\d{4})?(?:\s+\d{1,2}[:.]\d{2})?|\d{1,2}[:.]\d{2}(?:\s*(?:AM|PM))?)(?=\s|$)"""),
+            " "
+        ).trim()
+        t = t.replace(Regex("""\s{2,}"""), " ").trim()
         return t.ifBlank { raw.trim() }
     }
 
-    private suspend fun fetchTokenUsageViaServerAction(): Pair<String?, String> {
+    private data class TokenFetchResult(
+        val usage: String?,
+        val reason: String,
+        val foundActionId: String? = null
+    )
+
+    private suspend fun fetchTokenUsageOnce(cachedActionId: String): TokenFetchResult {
         return try {
             val varName = "__courierSubUsage_${System.currentTimeMillis()}"
-            evaluateJsRaw(MuseJsBridge.buildFetchSubscriptionActionToWindowJs(varName))
+            evaluateJsRaw(MuseJsBridge.buildFetchSubscriptionActionToWindowJs(varName, cachedActionId))
             val deadline = System.currentTimeMillis() + 20_000L
             while (System.currentTimeMillis() < deadline) {
                 val res = evaluateJsString("window['$varName'] || ''")
@@ -274,14 +292,19 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     val display = obj.optString("display", "").trim()
                     val hasPct = obj.optBoolean("hasPct", false)
                     val snippet = obj.optString("snippet", "").trim()
+                    val actionId = obj.optString("actionId", "").trim().ifBlank { null }
                     if (!hasPct && snippet.isNotBlank()) {
                         sendLog("Diagnostik token ($accountId, persen tidak ketemu): $snippet")
                     }
-                    return if (display.isNotBlank()) (display to "ok") else (null to "empty_value")
+                    return if (display.isNotBlank()) {
+                        TokenFetchResult(display, "ok", actionId)
+                    } else {
+                        TokenFetchResult(null, "empty_value", actionId)
+                    }
                 }
                 if (res.startsWith("OK:")) {
                     val value = res.removePrefix("OK:").trim()
-                    return if (value.isNotBlank()) (value to "ok") else (null to "empty_value")
+                    return if (value.isNotBlank()) TokenFetchResult(value, "ok") else TokenFetchResult(null, "empty_value")
                 }
                 if (res.startsWith("NONE_JSON:")) {
                     val obj = try {
@@ -294,20 +317,36 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     if (snippet.isNotBlank()) {
                         sendLog("Diagnostik token ($accountId, $reason): $snippet")
                     }
-                    return null to reason
+                    return TokenFetchResult(null, reason)
                 }
                 if (res.startsWith("NONE:")) {
-                    return null to res.removePrefix("NONE:").ifBlank { "unknown" }
+                    return TokenFetchResult(null, res.removePrefix("NONE:").ifBlank { "unknown" })
                 }
                 delay(250L)
             }
-            null to "timeout_10s"
+            TokenFetchResult(null, "timeout_20s")
         } catch (t: Throwable) {
-            null to "exception:${t.message ?: t.javaClass.simpleName}"
+            TokenFetchResult(null, "exception:${t.message ?: t.javaClass.simpleName}")
         }
     }
 
-    private suspend fun checkLoginStateOnMuse(): Triple<Boolean, String, String?> {
+    private suspend fun fetchTokenUsageViaServerAction(cachedActionId: String): TokenFetchResult {
+        val first = fetchTokenUsageOnce(cachedActionId)
+        if (first.usage != null) return first
+        sendLog("Pemakaian token ($accountId) percobaan 1 gagal (alasan: ${first.reason}), coba ulang dalam 5 detik...")
+        delay(5_000L)
+        return fetchTokenUsageOnce("")
+    }
+
+    private data class LoginCheckResult(
+        val isLoggedIn: Boolean,
+        val reason: String,
+        val tokenUsage: String? = null,
+        val foundActionId: String? = null,
+        val tokenReason: String? = null
+    )
+
+    private suspend fun checkLoginStateOnMuse(cachedActionId: String): LoginCheckResult {
         return withContext(Dispatchers.Main.immediate) {
             try {
                 webView.onResume()
@@ -329,23 +368,29 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         if (reason.isNotBlank()) lastReason = reason
                         if (status == "LOGIN") {
                             delay(1000L)
-                            val (usage, reasonUsage) = fetchTokenUsageViaServerAction()
-                            if (usage != null) {
-                                sendLog("Pemakaian token ($accountId): $usage")
+                            val tokenRes = fetchTokenUsageViaServerAction(cachedActionId)
+                            if (tokenRes.usage != null) {
+                                sendLog("Pemakaian token ($accountId): ${tokenRes.usage}")
                             } else {
-                                sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: $reasonUsage)")
+                                sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: ${tokenRes.reason})")
                             }
-                            return@withContext Triple(true, lastReason, usage)
+                            return@withContext LoginCheckResult(
+                                isLoggedIn = true,
+                                reason = lastReason,
+                                tokenUsage = tokenRes.usage,
+                                foundActionId = tokenRes.foundActionId,
+                                tokenReason = tokenRes.reason
+                            )
                         }
                         if (status == "EXPIRED") {
-                            return@withContext Triple(false, lastReason, null)
+                            return@withContext LoginCheckResult(false, lastReason)
                         }
                     }
                     delay(500L)
                 }
-                Triple(false, "timeout cek login ($lastReason)", null)
+                LoginCheckResult(false, "timeout cek login ($lastReason)")
             } catch (t: Throwable) {
-                Triple(false, "error cek login (${t.message ?: t.javaClass.simpleName})", null)
+                LoginCheckResult(false, "error cek login (${t.message ?: t.javaClass.simpleName})")
             } finally {
                 try {
                     webView.stopLoading()
@@ -362,12 +407,15 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         val textOrError: String,
         val outputFilePath: String? = null,
         val isLoggedIn: Boolean = true,
-        val tokenUsage: String? = null
+        val tokenUsage: String? = null,
+        val foundActionId: String? = null,
+        val tokenReason: String? = null
     )
 
     private suspend fun executePromptOnMuse(
         prompt: String,
-        inputFilePath: String?
+        inputFilePath: String?,
+        cachedActionId: String
     ): ExecResult {
         return withContext(Dispatchers.Main.immediate) {
             try {
@@ -734,18 +782,20 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 } else {
                     cleanedAnswer
                 }
-                val (tokenUsage, tokenReason) = fetchTokenUsageViaServerAction()
-                if (!tokenUsage.isNullOrBlank()) {
-                    sendLog("Pemakaian token ($accountId): $tokenUsage")
+                val tokenRes = fetchTokenUsageViaServerAction(cachedActionId)
+                if (!tokenRes.usage.isNullOrBlank()) {
+                    sendLog("Pemakaian token ($accountId): ${tokenRes.usage}")
                 } else {
-                    sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: $tokenReason)")
+                    sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: ${tokenRes.reason})")
                 }
                 ExecResult(
                     success = true,
                     textOrError = finalText,
                     outputFilePath = outputFilePath,
                     isLoggedIn = true,
-                    tokenUsage = tokenUsage?.ifBlank { null }
+                    tokenUsage = tokenRes.usage?.ifBlank { null },
+                    foundActionId = tokenRes.foundActionId,
+                    tokenReason = tokenRes.reason
                 )
             } catch (t: Throwable) {
                 ExecResult(false, "Error WebView ($accountId): ${t.message ?: t.javaClass.simpleName}")
@@ -1215,6 +1265,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         const val KEY_LOG_MESSAGE = "log_message"
         const val KEY_IS_LOGGED_IN = "is_logged_in"
         const val KEY_TOKEN_USAGE = "token_usage"
+        const val KEY_CACHED_ACTION_ID = "cached_action_id"
+        const val KEY_FOUND_ACTION_ID = "found_action_id"
+        const val KEY_TOKEN_REASON = "token_reason"
 
         private val VIDEO_PROMPT_REGEX = Regex(
             """\b(video|animasi|animation|clip|movie|footage|mp4|webm|render\s+video|generate\s+(a\s+)?video|buat(kan)?\s+video)\b""",

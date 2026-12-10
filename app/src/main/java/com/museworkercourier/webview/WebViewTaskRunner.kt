@@ -88,12 +88,20 @@ class WebViewTaskRunner(private val context: Context) {
                     val isLoggedIn = msg.data.getBoolean(AccountWebViewService.KEY_IS_LOGGED_IN, false)
                     val reason = msg.data.getString(AccountWebViewService.KEY_RESULT_OR_ERROR).orEmpty()
                     val tokenUsage = msg.data.getString(AccountWebViewService.KEY_TOKEN_USAGE)
+                    val foundActionId = msg.data.getString(AccountWebViewService.KEY_FOUND_ACTION_ID)
+                    val tokenReason = msg.data.getString(AccountWebViewService.KEY_TOKEN_REASON)
+                    if (!foundActionId.isNullOrBlank()) {
+                        appConfig.subscriptionActionId = foundActionId
+                    }
                     val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
                     appConfig.setAccountLoginStatus(slot, newStatus)
                     if (isLoggedIn) {
                         val existing = appConfig.getAccountTokenUsage(slot)
                         if (tokenUsage != null || existing == "tidak tersedia") {
                             appConfig.setAccountTokenUsage(slot, tokenUsage ?: "tidak tersedia")
+                        }
+                        if (tokenUsage == null && !tokenReason.isNullOrBlank()) {
+                            ActivityLogger.log("Token '$accountName' gagal diperbarui: $tokenReason")
                         }
                     }
                     safeUnbind()
@@ -112,6 +120,7 @@ class WebViewTaskRunner(private val context: Context) {
                     replyTo = replyMessenger
                     data = Bundle().apply {
                         putString(AccountWebViewService.KEY_REQUEST_ID, requestId)
+                        putString(AccountWebViewService.KEY_CACHED_ACTION_ID, appConfig.subscriptionActionId)
                     }
                 }
                 try {
@@ -222,12 +231,20 @@ class WebViewTaskRunner(private val context: Context) {
                             val outPath = msg.data.getString(AccountWebViewService.KEY_OUTPUT_FILE_PATH)
                             val isLoggedIn = msg.data.getBoolean(AccountWebViewService.KEY_IS_LOGGED_IN, true)
                             val tokenUsage = msg.data.getString(AccountWebViewService.KEY_TOKEN_USAGE)
+                            val foundActionId = msg.data.getString(AccountWebViewService.KEY_FOUND_ACTION_ID)
+                            val tokenReason = msg.data.getString(AccountWebViewService.KEY_TOKEN_REASON)
+                            if (!foundActionId.isNullOrBlank()) {
+                                appConfig.subscriptionActionId = foundActionId
+                            }
                             val newStatus = if (isLoggedIn) AppConfig.STATUS_LOGIN else AppConfig.STATUS_EXPIRED
                             if (appConfig.setAccountLoginStatus(slot, newStatus)) {
                                 ActivityLogger.log("Status login '$accountName' berubah -> $newStatus")
                             }
                             if (ok) {
                                 appConfig.setAccountTokenUsage(slot, tokenUsage ?: "tidak tersedia")
+                                if (tokenUsage == null && !tokenReason.isNullOrBlank()) {
+                                    ActivityLogger.log("Token '$accountName' gagal diperbarui: $tokenReason")
+                                }
                             }
                             safeUnbind()
                             if (cont.isActive) {
@@ -254,6 +271,7 @@ class WebViewTaskRunner(private val context: Context) {
                     data = Bundle().apply {
                         putString(AccountWebViewService.KEY_REQUEST_ID, requestId)
                         putString(AccountWebViewService.KEY_PROMPT, prompt)
+                        putString(AccountWebViewService.KEY_CACHED_ACTION_ID, appConfig.subscriptionActionId)
                         inputFilePath?.let { putString(AccountWebViewService.KEY_INPUT_FILE_PATH, it) }
                     }
                 }

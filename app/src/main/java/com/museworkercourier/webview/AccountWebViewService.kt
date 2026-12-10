@@ -238,24 +238,25 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
         }
     }
 
-    private suspend fun fetchTokenUsageViaServerAction(): String? {
+    private suspend fun fetchTokenUsageViaServerAction(): Pair<String?, String> {
         return try {
             val varName = "__courierSubUsage_${System.currentTimeMillis()}"
             evaluateJsRaw(MuseJsBridge.buildFetchSubscriptionActionToWindowJs(varName))
-            val deadline = System.currentTimeMillis() + 8_000L
+            val deadline = System.currentTimeMillis() + 10_000L
             while (System.currentTimeMillis() < deadline) {
                 val res = evaluateJsString("window['$varName'] || ''")
                 if (res.startsWith("OK:")) {
-                    return res.removePrefix("OK:").trim().ifBlank { null }
+                    val value = res.removePrefix("OK:").trim()
+                    return if (value.isNotBlank()) (value to "ok") else (null to "empty_value")
                 }
                 if (res.startsWith("NONE:")) {
-                    return null
+                    return null to res.removePrefix("NONE:").ifBlank { "unknown" }
                 }
                 delay(250L)
             }
-            null
-        } catch (_: Throwable) {
-            null
+            null to "timeout_10s"
+        } catch (t: Throwable) {
+            null to "exception:${t.message ?: t.javaClass.simpleName}"
         }
     }
 
@@ -280,7 +281,12 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                         val reason = obj.optString("reason", "")
                         if (reason.isNotBlank()) lastReason = reason
                         if (status == "LOGIN") {
-                            val usage = fetchTokenUsageViaServerAction()
+                            val (usage, reasonUsage) = fetchTokenUsageViaServerAction()
+                            if (usage != null) {
+                                sendLog("Pemakaian token ($accountId): $usage")
+                            } else {
+                                sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: $reasonUsage)")
+                            }
                             return@withContext Triple(true, lastReason, usage)
                         }
                         if (status == "EXPIRED") {
@@ -466,6 +472,9 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 }
                 sendLog("Prompt diketik ke textarea (${prompt.replace("\n", " ").take(40)})")
 
+                // Start MutationObserver on chat container before clicking Send
+                evaluateJsRaw(MuseJsBridge.START_CHAT_OBSERVER_JS)
+
                 // Poll for Send button to appear & become enabled (up to 6 seconds)
                 var clickResult = ""
                 val clickDeadline = System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS
@@ -527,6 +536,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 }
 
                 if (!started) {
+                    val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_CHAT_DOM_JS)
+                    sendLog("Diagnostik timeout Fase 1 ($accountId): $diag")
                     return@withContext if (isVideoTask) {
                         val msg = "[Info: Tugas video menunggu 420 detik di $accountId, namun belum ada video maupun jawaban baru dari muse.ai.]"
                         sendLog("Timeout 420 detik: tidak ada video/jawaban baru")
@@ -534,7 +545,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     } else {
                         ExecResult(
                             false,
-                            "Timeout 90 detik menunggu pesan asisten baru dari muse.ai ($accountId, pesan_lama=$oldCount)."
+                            "Timeout 90 detik menunggu pesan asisten baru dari muse.ai ($accountId, pesan_lama=$oldCount) | $diag"
                         )
                     }
                 }
@@ -572,6 +583,8 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     finalState.hasCanvas
 
                 if (finalState.generating || (!finalState.hasNew && !hasAnyMedia)) {
+                    val diag = evaluateJsString(MuseJsBridge.DIAGNOSE_CHAT_DOM_JS)
+                    sendLog("Diagnostik timeout Fase 2 ($accountId): $diag")
                     return@withContext if (isVideoTask) {
                         val msg = "[Info: Tugas video menunggu 420 detik di $accountId, namun video atau jawaban baru belum selesai/tersedia dari muse.ai.]"
                         sendLog("Timeout 420 detik tugas video: membalas RESULT penjelasan singkat")
@@ -579,7 +592,7 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                     } else {
                         ExecResult(
                             false,
-                            "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount})."
+                            "Timeout 120 detik menunggu jawaban muse.ai selesai ($accountId, hasNew=${finalState.hasNew}, total=${finalState.totalCount}) | $diag"
                         )
                     }
                 }
@@ -672,18 +685,18 @@ abstract class AccountWebViewService(private val accountId: String) : Service() 
                 } else {
                     answerText
                 }
-                val tokenUsage = fetchTokenUsageViaServerAction().orEmpty()
-                if (tokenUsage.isNotBlank()) {
+                val (tokenUsage, tokenReason) = fetchTokenUsageViaServerAction()
+                if (!tokenUsage.isNullOrBlank()) {
                     sendLog("Pemakaian token ($accountId): $tokenUsage")
                 } else {
-                    sendLog("Pemakaian token ($accountId): tidak tersedia")
+                    sendLog("Pemakaian token ($accountId): tidak tersedia (alasan: $tokenReason)")
                 }
                 ExecResult(
                     success = true,
                     textOrError = finalText,
                     outputFilePath = outputFilePath,
                     isLoggedIn = true,
-                    tokenUsage = tokenUsage.ifBlank { null }
+                    tokenUsage = tokenUsage?.ifBlank { null }
                 )
             } catch (t: Throwable) {
                 ExecResult(false, "Error WebView ($accountId): ${t.message ?: t.javaClass.simpleName}")

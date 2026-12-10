@@ -97,47 +97,64 @@ object MuseJsBridge {
                 function findActionId() {
                     if (window.__courierSubActionId) return Promise.resolve(window.__courierSubActionId);
                     var urls = [];
-                    var scripts = document.querySelectorAll('script[src]');
-                    for (var i = 0; i < scripts.length; i++) {
-                        var s = scripts[i].src || '';
-                        if (s.indexOf('/_next/static/') !== -1 && urls.indexOf(s) === -1) urls.push(s);
+                    function addUrl(u) {
+                        if (!u) return;
+                        if (u.indexOf('/') === 0) u = location.origin + u;
+                        if (u.indexOf('/_next/static/') !== -1 && u.indexOf('.js') !== -1 && urls.indexOf(u) === -1) {
+                            urls.push(u);
+                        }
                     }
+                    var scripts = document.querySelectorAll('script[src]');
+                    for (var i = 0; i < scripts.length; i++) addUrl(scripts[i].src || '');
                     try {
                         var entries = performance.getEntriesByType('resource') || [];
-                        for (var j = 0; j < entries.length; j++) {
-                            var n = entries[j].name || '';
-                            if (n.indexOf('/_next/static/') !== -1 && n.indexOf('.js') !== -1 && urls.indexOf(n) === -1) {
-                                urls.push(n);
-                            }
-                        }
+                        for (var j = 0; j < entries.length; j++) addUrl(entries[j].name || '');
                     } catch (e) {}
 
-                    var idx = 0;
-                    function nextChunk() {
-                        if (idx >= urls.length) return Promise.resolve('');
-                        var u = urls[idx++];
-                        return fetch(u).then(function(r) { return r.text(); }).then(function(code) {
-                            var pos = code.indexOf('fetchSubscriptionAction');
-                            if (pos !== -1) {
-                                var slice = code.slice(Math.max(0, pos - 260), Math.min(code.length, pos + 260));
-                                var m = slice.match(/["']([0-9a-f]{32,64})["']/i);
-                                if (m && m[1]) {
-                                    window.__courierSubActionId = m[1];
-                                    return m[1];
+                    function scanChunks(list) {
+                        var idx = 0;
+                        function nextChunk() {
+                            if (idx >= list.length) return Promise.resolve('');
+                            var u = list[idx++];
+                            return fetch(u).then(function(r) { return r.text(); }).then(function(code) {
+                                var pos = code.indexOf('fetchSubscriptionAction');
+                                if (pos !== -1) {
+                                    var slice = code.slice(Math.max(0, pos - 300), Math.min(code.length, pos + 300));
+                                    var m = slice.match(/["']([0-9a-f]{32,64})["']/i);
+                                    if (m && m[1]) {
+                                        window.__courierSubActionId = m[1];
+                                        return m[1];
+                                    }
                                 }
-                            }
-                            return nextChunk();
-                        }).catch(function() { return nextChunk(); });
+                                return nextChunk();
+                            }).catch(function() { return nextChunk(); });
+                        }
+                        return nextChunk();
                     }
-                    return nextChunk();
+
+                    return scanChunks(urls).then(function(found) {
+                        if (found) return found;
+                        // Expand search by fetching main HTML page and collecting all /_next/static/*.js chunks
+                        return fetch(location.origin + '/', { credentials: 'include' })
+                            .then(function(r) { return r.text(); })
+                            .then(function(html) {
+                                var extra = [];
+                                var re = /\/_next\/static\/[^"'\s<>\\]+\.js/g;
+                                var match;
+                                while ((match = re.exec(html)) !== null) {
+                                    var full = location.origin + match[0];
+                                    if (urls.indexOf(full) === -1 && extra.indexOf(full) === -1) {
+                                        extra.push(full);
+                                    }
+                                }
+                                return scanChunks(extra);
+                            })
+                            .catch(function() { return ''; });
+                    });
                 }
 
-                findActionId().then(function(actionId) {
-                    if (!actionId) {
-                        window['$varName'] = 'NONE:no_action_id';
-                        return;
-                    }
-                    return fetch(location.origin + location.pathname, {
+                function postAction(targetUrl, actionId) {
+                    return fetch(targetUrl, {
                         method: 'POST',
                         credentials: 'include',
                         headers: {
@@ -147,10 +164,37 @@ object MuseJsBridge {
                         },
                         body: JSON.stringify([{ includeAgreement: true }])
                     }).then(function(resp) {
-                        return resp.text();
-                    }).then(function(txt) {
-                        var parsed = parseFlightResponse(txt);
-                        window['$varName'] = parsed ? ('OK:' + parsed) : 'NONE:empty_parse';
+                        return resp.text().then(function(txt) {
+                            return { status: resp.status, ok: resp.ok, text: txt };
+                        });
+                    });
+                }
+
+                findActionId().then(function(actionId) {
+                    if (!actionId) {
+                        window['$varName'] = 'NONE:no_action_id';
+                        return;
+                    }
+                    // Try root muse.ai first, then fallback to current page pathname
+                    return postAction(location.origin + '/', actionId).then(function(res1) {
+                        var parsed1 = res1.ok ? parseFlightResponse(res1.text) : '';
+                        if (parsed1) {
+                            window['$varName'] = 'OK:' + parsed1;
+                            return;
+                        }
+                        if (location.pathname && location.pathname !== '/') {
+                            return postAction(location.origin + location.pathname, actionId).then(function(res2) {
+                                var parsed2 = res2.ok ? parseFlightResponse(res2.text) : '';
+                                if (parsed2) {
+                                    window['$varName'] = 'OK:' + parsed2;
+                                } else if (!res2.ok) {
+                                    window['$varName'] = 'NONE:http_' + res2.status;
+                                } else {
+                                    window['$varName'] = 'NONE:empty_parse';
+                                }
+                            });
+                        }
+                        window['$varName'] = !res1.ok ? ('NONE:http_' + res1.status) : 'NONE:empty_parse';
                     });
                 }).catch(function(err) {
                     window['$varName'] = 'NONE:' + (err && err.message ? err.message : 'err');
@@ -257,23 +301,73 @@ object MuseJsBridge {
         })();
     """
 
+    const val START_CHAT_OBSERVER_JS = """
+        (function() {
+            try {
+                if (window.__courierObserver) {
+                    window.__courierObserver.disconnect();
+                }
+                window.__courierMutated = false;
+                var target = document.querySelector('main') || document.body;
+                if (!target) return 'NO_TARGET';
+                window.__courierObserver = new MutationObserver(function() {
+                    window.__courierMutated = true;
+                });
+                window.__courierObserver.observe(target, { childList: true, subtree: true, characterData: true });
+                return 'OBSERVER_STARTED';
+            } catch (e) {
+                return 'ERR:' + e.message;
+            }
+        })();
+    """
+
+    const val DIAGNOSE_CHAT_DOM_JS = """
+        (function() {
+            var root = document.querySelector('main') || document.body;
+            var txt = root ? (root.innerText || '').replace(/\s+/g, ' ').trim() : '';
+            var last200 = txt.slice(-200);
+            var cBubble = document.querySelectorAll('[class*="hatch-agent-bubble"]').length;
+            var cGroup = document.querySelectorAll('div[class*="hatch-chat-group"]').length;
+            var cMsg = document.querySelectorAll('[data-testid*="message" i], [class*="message" i], [class*="markdown" i], [class*="prose" i], article').length;
+            var mutated = !!window.__courierMutated;
+            return 'url=' + location.href + ' | counts(bubble=' + cBubble + ',group=' + cGroup + ',msg=' + cMsg + ') | mutated=' + mutated + ' | last200=' + last200;
+        })();
+    """
+
     const val MARK_OLD_BUBBLES_JS = """
         (function() {
             function cleanText(el) {
                 if (!el) return '';
                 var clone = el.cloneNode(true);
-                var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]');
+                var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea');
                 for (var i = 0; i < noise.length; i++) {
                     noise[i].remove();
                 }
                 return (clone.innerText || clone.textContent || '').trim();
             }
 
-            var all = document.querySelectorAll('[class*="hatch-agent-bubble"], div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"]');
+            var selectors = [
+                '[class*="hatch-agent-bubble"]',
+                'div[class*="hatch-chat-group"]',
+                '[data-message-author-role="assistant"]',
+                '[data-role="assistant"]',
+                '[data-testid*="assistant" i]',
+                '[data-testid*="message" i]',
+                '[class*="assistant" i]',
+                '[class*="message" i]',
+                '[class*="markdown" i]',
+                '[class*="prose" i]',
+                'article'
+            ];
+            var all = document.querySelectorAll(selectors.join(', ') + ', [class*="hatch-user"], [data-testid*="user"]');
             var sigs = [];
+            var markedCount = 0;
             for (var i = 0; i < all.length; i++) {
-                all[i].setAttribute('data-courier-old', '1');
-                var t = cleanText(all[i]);
+                var el = all[i];
+                if (el.closest('nav, header, aside, form') || el.querySelector('textarea')) continue;
+                el.setAttribute('data-courier-old', '1');
+                markedCount++;
+                var t = cleanText(el);
                 if (t) sigs.push(t.slice(0, 120));
             }
             var oldImgs = document.querySelectorAll('img');
@@ -284,7 +378,9 @@ object MuseJsBridge {
             for (var v = 0; v < oldMedia.length; v++) {
                 oldMedia[v].setAttribute('data-courier-old', '1');
             }
-            return JSON.stringify({ count: all.length, sigs: sigs });
+            var root = document.querySelector('main') || document.body;
+            window.__courierOldChatText = root ? (root.innerText || '').replace(/\s+/g, ' ').trim() : '';
+            return JSON.stringify({ count: markedCount, sigs: sigs });
         })();
     """
 
@@ -295,7 +391,7 @@ object MuseJsBridge {
                 function cleanText(el) {
                     if (!el) return '';
                     var clone = el.cloneNode(true);
-                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"]');
+                    var noise = clone.querySelectorAll('button, [role="button"], svg, [aria-hidden="true"], textarea');
                     for (var i = 0; i < noise.length; i++) {
                         noise[i].remove();
                     }
@@ -303,26 +399,50 @@ object MuseJsBridge {
                 }
 
                 var generating = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
-                                    document.querySelector('button[aria-label="Stop"]'));
+                                    document.querySelector('button[aria-label="Stop"]') ||
+                                    document.querySelector('button[aria-label*="Stop" i]') ||
+                                    document.querySelector('button[aria-label*="Hentikan" i]'));
 
-                // Find the NEW chat element containing the newly sent prompt (ignoring textarea and old marked elements)
+                // Find the NEW chat element containing the newly sent prompt (multi-selector, ignoring textarea/nav/old)
                 var lastPromptEl = null;
                 if (promptSnippet && promptSnippet.length >= 4) {
-                    var groups = document.querySelectorAll('div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"]');
+                    var promptSelectors = 'div[class*="hatch-chat-group"], [class*="hatch-user"], [data-testid*="user"], [data-message-author-role="user"], [data-role="user"], [data-testid*="message" i], [class*="message" i], article, p, div';
+                    var groups = document.querySelectorAll(promptSelectors);
                     for (var g = groups.length - 1; g >= 0; g--) {
-                        if (groups[g].getAttribute('data-courier-old') === '1') continue;
-                        if (groups[g].querySelector('textarea')) continue;
-                        var gt = (groups[g].innerText || '').trim();
-                        if (gt.indexOf(promptSnippet) !== -1) {
-                            lastPromptEl = groups[g];
+                        var cel = groups[g];
+                        if (cel.getAttribute('data-courier-old') === '1') continue;
+                        if (cel.closest('nav, header, aside, form') || cel.querySelector('textarea')) continue;
+                        var gt = (cel.innerText || '').trim();
+                        if (gt.indexOf(promptSnippet) !== -1 && gt.length < promptSnippet.length + 400) {
+                            lastPromptEl = cel;
                             break;
                         }
                     }
                 }
 
-                var bubbles = document.querySelectorAll('[class*="hatch-agent-bubble"]');
-                if (bubbles.length === 0) {
-                    bubbles = document.querySelectorAll('div[class*="hatch-chat-group"]');
+                // Multi-selector fallback for assistant messages
+                var msgSelectors = [
+                    '[class*="hatch-agent-bubble"]',
+                    'div[class*="hatch-chat-group"]',
+                    '[data-message-author-role="assistant"]',
+                    '[data-role="assistant"]',
+                    '[data-testid*="assistant" i]',
+                    '[data-testid*="message" i]',
+                    '[class*="assistant" i]',
+                    '[class*="markdown" i]',
+                    '[class*="prose" i]',
+                    'article'
+                ];
+                var bubbles = [];
+                for (var s = 0; s < msgSelectors.length; s++) {
+                    var found = document.querySelectorAll(msgSelectors[s]);
+                    if (found && found.length > 0) {
+                        for (var f = 0; f < found.length; f++) {
+                            var fel = found[f];
+                            if (fel.closest('nav, header, aside, form') || fel.querySelector('textarea')) continue;
+                            if (bubbles.indexOf(fel) === -1) bubbles.push(fel);
+                        }
+                    }
                 }
 
                 var newText = '';
@@ -335,7 +455,6 @@ object MuseJsBridge {
                     var el = bubbles[i];
                     if (el.getAttribute('data-courier-old') === '1') continue;
                     if (lastPromptEl && el !== lastPromptEl) {
-                        // Ensure assistant bubble is AFTER (or inside) the newly sent prompt element in DOM order
                         var pos = lastPromptEl.compareDocumentPosition(el);
                         var isAfter = !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
                         var isInside = lastPromptEl.contains(el);
@@ -343,7 +462,6 @@ object MuseJsBridge {
                     }
                     var t = cleanText(el);
                     if (!t) continue;
-                    // Never return the user's own prompt text as the assistant answer
                     if (promptSnippet && t === promptSnippet) continue;
                     var sig = t.slice(0, 120);
                     if (oldSigs.indexOf(sig) !== -1) continue;
@@ -539,10 +657,38 @@ object MuseJsBridge {
                     break;
                 }
 
+                // Fallback: compare chat container text before & after prompt
+                var promptInText = false;
+                var rootEl = document.querySelector('main') || document.body;
+                var curChatText = rootEl ? (rootEl.innerText || '').replace(/\s+/g, ' ').trim() : '';
+                if (promptSnippet && promptSnippet.length >= 4 && curChatText) {
+                    var oldText = window.__courierOldChatText || '';
+                    var searchStart = 0;
+                    if (oldText && curChatText.indexOf(oldText) === 0) {
+                        searchStart = oldText.length;
+                    }
+                    var pIdx = curChatText.indexOf(promptSnippet, searchStart);
+                    if (pIdx === -1 && curChatText.length > oldText.length) {
+                        pIdx = curChatText.lastIndexOf(promptSnippet);
+                    }
+                    if (pIdx !== -1) {
+                        promptInText = true;
+                        if (!hasNew) {
+                            var afterPrompt = curChatText.slice(pIdx + promptSnippet.length).trim();
+                            // Strip common trailing composer UI labels
+                            afterPrompt = afterPrompt.replace(/\s*(Send|Stop|Kirim pesan|Ask anything|Type a message.*)$/i, '').trim();
+                            if (afterPrompt.length >= 2) {
+                                hasNew = true;
+                                newText = afterPrompt;
+                            }
+                        }
+                    }
+                }
+
                 return JSON.stringify({
                     totalCount: bubbles.length,
                     hasNew: hasNew,
-                    hasPromptInDom: !!lastPromptEl,
+                    hasPromptInDom: !!lastPromptEl || promptInText,
                     newText: newText,
                     downloadLinks: downloadLinks,
                     inlineImages: inlineImages,
